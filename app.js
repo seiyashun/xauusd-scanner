@@ -50,54 +50,82 @@ function alignByTimestamp(sourceArr, targetTs) {
 }
 
 async function fetchOrderFlow(period, limit = 24) {
-  const [klines, oiHist, taker, topPos, retailAcc] = await Promise.all([
-    fetchJsonSafe(`${FAPI_BASE}/fapi/v1/klines?symbol=${SYMBOL}&interval=${period}&limit=${limit + 10}`, []),
+  const [klines, oiHist, liveOiData, taker, topPos, retailAcc] = await Promise.all([
+    fetchJson(`${FAPI_BASE}/fapi/v1/klines?symbol=${SYMBOL}&interval=${period}&limit=${limit + 10}`),
     fetchJsonSafe(`${FAPI_BASE}/futures/data/openInterestHist?symbol=${SYMBOL}&period=${period}&limit=${limit}`, []),
-    fetchJson(`${FAPI_BASE}/futures/data/takerlongshortRatio?symbol=${SYMBOL}&period=${period}&limit=${limit}`),
+    fetchJsonSafe(`${FAPI_BASE}/fapi/v1/openInterest?symbol=${SYMBOL}`, null),
+    fetchJsonSafe(`${FAPI_BASE}/futures/data/takerlongshortRatio?symbol=${SYMBOL}&period=${period}&limit=${limit}`, []),
     fetchJson(`${FAPI_BASE}/futures/data/topLongShortPositionRatio?symbol=${SYMBOL}&period=${period}&limit=${limit}`),
     fetchJson(`${FAPI_BASE}/futures/data/globalLongShortAccountRatio?symbol=${SYMBOL}&period=${period}&limit=${limit}`)
   ]);
 
-  if (!Array.isArray(taker) || !taker.length) {
-    throw new Error(`Không có dữ liệu Taker cho khung ${period}`);
+  if (!Array.isArray(klines) || !klines.length) {
+    throw new Error(`Không có dữ liệu nến cho khung ${period}`);
   }
 
-  // Tính EMA20 từ dữ liệu nến
+  // 1. Tính EMA20 trên toàn bộ 34 nến
   const closes = klines.map(k => parseFloat(k[4]));
   const ema20Arr = calcEMA(closes, 20);
-  const klineObjs = klines.map((k, i) => ({
-    timestamp: Number(k[0]),
-    close: parseFloat(k[4]),
-    ema20: ema20Arr[i]
-  }));
 
-  // Đồng bộ chuỗi dữ liệu theo timestamp của Taker
-  const series = taker.map(t => {
-    const ts = Number(t.timestamp);
-    const buyVol = parseFloat(t.buyVol);
-    const sellVol = parseFloat(t.sellVol);
+  // 2. Lấy 24 nến gần nhất (bao gồm cả nến đang chạy ở cuối mảng)
+  const startIdx = Math.max(0, klines.length - limit);
+  const recentKlines = klines.slice(startIdx);
+  const recentEma = ema20Arr.slice(startIdx);
+  const now = Date.now();
+
+  const series = recentKlines.map((k, i) => {
+    const ts = Number(k[0]);
+    const closeTime = Number(k[6]);
+    const isLive = now <= closeTime;
+
+    // Ưu tiên takerlongshortRatio nếu nến đã đóng; nếu nến đang chạy thì tính trực tiếp từ k[5] & k[9]
+    const takerItem = taker.find(t => Number(t.timestamp) === ts);
+    let buyVol, sellVol, takerRatio;
+
+    if (takerItem) {
+      buyVol = parseFloat(takerItem.buyVol);
+      sellVol = parseFloat(takerItem.sellVol);
+      takerRatio = parseFloat(takerItem.buySellRatio);
+    } else {
+      const totalVol = parseFloat(k[5]);
+      buyVol = parseFloat(k[9]);
+      sellVol = Math.max(0, totalVol - buyVol);
+      takerRatio = sellVol > 0 ? buyVol / sellVol : (buyVol > 0 ? 2.0 : 1.0);
+    }
+
     const totalVol = buyVol + sellVol;
     const buyPct = totalVol > 0 ? (buyVol / totalVol) * 100 : 50;
 
     const topItem = alignByTimestamp(topPos, ts);
     const retailItem = alignByTimestamp(retailAcc, ts);
-    const oiItem = alignByTimestamp(oiHist, ts);
-    const kItem = alignByTimestamp(klineObjs, ts);
+
+    // Lấy OI: ưu tiên lịch sử khớp giờ -> OI live (nếu là nến đang chạy) -> gần nhất
+    const oiExact = oiHist.find(o => Number(o.timestamp) === ts);
+    let oi = 0;
+    if (oiExact) {
+      oi = parseFloat(oiExact.sumOpenInterest);
+    } else if (isLive && liveOiData && liveOiData.openInterest) {
+      oi = parseFloat(liveOiData.openInterest);
+    } else {
+      const oiFallback = alignByTimestamp(oiHist, ts);
+      oi = oiFallback ? parseFloat(oiFallback.sumOpenInterest) : 0;
+    }
 
     return {
       timestamp: ts,
-      takerRatio: parseFloat(t.buySellRatio),
+      isLive,
+      takerRatio,
       buyPct,
       sellPct: 100 - buyPct,
       topLongPct: topItem ? parseFloat(topItem.longAccount) * 100 : 50,
       retailLongPct: retailItem ? parseFloat(retailItem.longAccount) * 100 : 50,
-      oi: oiItem ? parseFloat(oiItem.sumOpenInterest) : 0,
-      price: kItem ? kItem.close : 0,
-      ema20: kItem ? kItem.ema20 : 0
+      oi,
+      price: parseFloat(k[4]),
+      ema20: recentEma[i]
     };
   });
 
-  // Tính Delta & chấm điểm cho từng mốc
+  // 3. Tính Delta & chấm điểm
   const rows = series.map((cur, idx) => {
     const winStart = Math.max(0, idx - 19);
     const windowSlice = series.slice(winStart, idx + 1);
@@ -418,7 +446,7 @@ function renderActiveView() {
   const tbody = document.getElementById("history-tbody");
   tbody.innerHTML = history.map(row => `
     <tr>
-      <td>${formatTimeVN(row.timestamp)}</td>
+      <td>${formatTimeVN(row.timestamp)} ${row.isLive ? '<span class="tag neutral">LIVE</span>' : ''}</td>
       <td><strong>${row.takerRatio.toFixed(3)}</strong></td>
       <td class="${row.buyPct >= 50 ? "text-bull" : "text-bear"}">${row.buyPct.toFixed(1)}%</td>
       <td class="${row.topDelta >= 0 ? "text-bull" : "text-bear"}">${row.topLongPct.toFixed(1)}% (${row.topDelta >= 0 ? "+" : ""}${row.topDelta.toFixed(1)}%)</td>
