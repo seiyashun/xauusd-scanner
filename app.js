@@ -1,4 +1,12 @@
-// XAUUSD Scanner v2 — Binance XAUTUSDT primary, M5/M15, closed-candle-only scoring
+// XAUUSD Scanner v2.2 — Binance XAUTUSDT primary, M5/M15, closed-candle-only scoring
+// v2.2: thêm chuyển mã XAUUSD / BTCUSD / DXY + nút Check tương quan XAU–DXY.
+//   - XAU: Binance XAUTUSDT (giá + order flow) / TV OANDA:XAUUSD.
+//   - BTC: Binance BTCUSDT (giá + order flow, cùng endpoint Binance) / TV BINANCE:BTCUSDT.
+//   - DXY: Yahoo DX-Y.NYB qua proxy CORS (chỉ giá + EMA, KHÔNG có order flow)
+//     / TV TVC:DXY. DXY không có trên Binance futures nên không thể có OI/taker.
+//   - Nút Check tương quan: Pearson trên log-return của 100 nến H1 đã đóng
+//     của XAU và DXY + xu hướng riêng từng bên (3 nến + EMA20). Chỉ là đo lường
+//     thống kê, KHÔNG phải tín hiệu mua/bán.
 // Thay đổi so với v1:
 //  1. Thêm M5, M15; ngưỡng biến động 3 nến co theo căn thời gian (xem PRICE_MOVE_THRESH).
 //  2. Tách nguồn giá thành "provider": Binance XAUTUSDT (mặc định, giữ nguyên
@@ -28,7 +36,20 @@ const PRICE_PROVIDER = "binance"; // "binance" | "yahoo" | "twelve"
 const TWELVE_API_KEY = ""; // <-- điền key Twelve Data nếu dùng provider "twelve"
 const CORS_PROXY = "https://proxy.cors.dev/"; // proxy CORS công khai, không cần key
 
-const SYMBOL = "XAUTUSDT"; // chỉ dùng cho provider Binance
+// --- CẤU HÌNH MÃ GIAO DỊCH (đổi mã ở đây, không sửa logic chấm điểm) ---
+const SYMBOLS = {
+  XAU: { label: "XAUUSD", tvSymbol: "OANDA:XAUUSD", provider: "binance",
+         binanceSymbol: "XAUTUSDT", yahooSymbol: null, hasOrderFlow: true,
+         priceLabel: "GIÁ XAUTUSDT (SPOT GOLD 1:1)", pricePrefix: "$", decimals: 2 },
+  BTC: { label: "BTCUSD", tvSymbol: "BINANCE:BTCUSDT", provider: "binance",
+         binanceSymbol: "BTCUSDT", yahooSymbol: null, hasOrderFlow: true,
+         priceLabel: "GIÁ BTCUSDT", pricePrefix: "$", decimals: 2 },
+  DXY: { label: "DXY", tvSymbol: "TVC:DXY", provider: "yahoo",
+         binanceSymbol: null, yahooSymbol: "DX-Y.NYB", hasOrderFlow: false,
+         priceLabel: "CHỈ SỐ DXY (YAHOO)", pricePrefix: "", decimals: 2 }
+};
+let activeSymbol = "XAU"; // mã đang xem: "XAU" | "BTC" | "DXY"
+const SYMBOL = "XAUTUSDT"; // giữ lại để tương thích: mã Binance của XAU (mặc định)
 const FAPI_BASE = "https://fapi.binance.com";
 const TIMEFRAMES = ["5m", "15m", "30m", "1h", "4h"];
 const TF_LABELS = { "5m": "M5", "15m": "M15", "30m": "M30", "1h": "H1", "4h": "H4" };
@@ -119,7 +140,7 @@ function resampleCandles(candles, factor) {
   return out;
 }
 
-async function fetchKlines(provider, interval, limit = EMA_WARMUP_CANDLES) {
+async function fetchKlines(provider, interval, limit = EMA_WARMUP_CANDLES, yahooSymbol = "GC=F") {
   if (provider === "binance") {
     const raw = await fetchJson(
       `${FAPI_BASE}/fapi/v1/klines?symbol=${SYMBOL}&interval=${interval}&limit=${limit}`
@@ -138,11 +159,11 @@ async function fetchKlines(provider, interval, limit = EMA_WARMUP_CANDLES) {
     // range 5d cho M5/M15/M30 (đủ ~120 nến), 1mo cho H1/H4.
     const range = TF_MINUTES[interval] <= 30 ? "5d" : "1mo";
     const yahooInterval = YAHOO_INTERVAL[interval];
-    const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent("GC=F")}?range=${range}&interval=${yahooInterval}`;
+    const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(yahooSymbol)}?range=${range}&interval=${yahooInterval}`;
     const json = await fetchJson(CORS_PROXY + url);
     const result = json && json.chart && json.chart.result && json.chart.result[0];
     if (!result || !Array.isArray(result.timestamp)) {
-      throw new Error(`Yahoo không trả dữ liệu GC=F khung ${interval}: ${json && json.chart && json.chart.error ? json.chart.error.description : "rỗng"}`);
+      throw new Error(`Yahoo không trả dữ liệu ${yahooSymbol} khung ${interval}: ${json && json.chart && json.chart.error ? json.chart.error.description : "rỗng"}`);
     }
     const q = result.indicators.quote[0];
     let candles = result.timestamp.map((ts, i) => ({
@@ -152,7 +173,7 @@ async function fetchKlines(provider, interval, limit = EMA_WARMUP_CANDLES) {
       closeTime: ts * 1000 + TF_MINUTES[interval] * 60000 - 1
     })).filter(c => c.close != null && !Number.isNaN(c.close));
     if (interval === "4h") candles = resampleCandles(candles, 4);
-    if (!candles.length) throw new Error(`Yahoo không có nến đóng cho khung ${interval}`);
+    if (!candles.length) throw new Error(`Yahoo không có nến đóng ${yahooSymbol} khung ${interval}`);
     return candles.slice(-limit);
   }
 
@@ -212,23 +233,27 @@ function computeMetrics(series, idx, period) {
   };
 }
 
-async function fetchOrderFlow(period, limit = SCORE_WINDOW) {
-  const provider = PROVIDERS[PRICE_PROVIDER] || PROVIDERS.binance;
+async function fetchOrderFlow(period, limit = SCORE_WINDOW, symbolKey = activeSymbol) {
+  const sym = SYMBOLS[symbolKey] || SYMBOLS.XAU;
+  // Provider của MÃ (DXY = yahoo) thắng provider toàn cục; XAU/BTC = binance.
+  const priceProvider = sym.provider;
+  const provider = PROVIDERS[priceProvider] || PROVIDERS.binance;
+  const binanceSymbol = sym.binanceSymbol || SYMBOL;
   const tfMs = TF_MINUTES[period] * 60000;
   const now = Date.now();
 
-  const klines = await fetchKlines(PRICE_PROVIDER, period, EMA_WARMUP_CANDLES);
+  const klines = await fetchKlines(priceProvider, period, EMA_WARMUP_CANDLES, sym.yahooSymbol || "GC=F");
 
   // Order flow CHỈ có ở Binance futures. Provider khác: mảng rỗng -> hasOI=false,
   // taker/top/retail về mặc định trung tính, scoring chỉ còn giá + EMA.
   let oiHist = [], liveOiData = null, taker = [], topPos = [], retailAcc = [];
   if (provider.hasOrderFlow) {
     [oiHist, liveOiData, taker, topPos, retailAcc] = await Promise.all([
-      fetchJsonSafe(`${FAPI_BASE}/futures/data/openInterestHist?symbol=${SYMBOL}&period=${period}&limit=${limit}`, []),
-      fetchJsonSafe(`${FAPI_BASE}/fapi/v1/openInterest?symbol=${SYMBOL}`, null),
-      fetchJsonSafe(`${FAPI_BASE}/futures/data/takerlongshortRatio?symbol=${SYMBOL}&period=${period}&limit=${limit}`, []),
-      fetchJsonSafe(`${FAPI_BASE}/futures/data/topLongShortPositionRatio?symbol=${SYMBOL}&period=${period}&limit=${limit}`, []),
-      fetchJsonSafe(`${FAPI_BASE}/futures/data/globalLongShortAccountRatio?symbol=${SYMBOL}&period=${period}&limit=${limit}`, [])
+      fetchJsonSafe(`${FAPI_BASE}/futures/data/openInterestHist?symbol=${binanceSymbol}&period=${period}&limit=${limit}`, []),
+      fetchJsonSafe(`${FAPI_BASE}/fapi/v1/openInterest?symbol=${binanceSymbol}`, null),
+      fetchJsonSafe(`${FAPI_BASE}/futures/data/takerlongshortRatio?symbol=${binanceSymbol}&period=${period}&limit=${limit}`, []),
+      fetchJsonSafe(`${FAPI_BASE}/futures/data/topLongShortPositionRatio?symbol=${binanceSymbol}&period=${period}&limit=${limit}`, []),
+      fetchJsonSafe(`${FAPI_BASE}/futures/data/globalLongShortAccountRatio?symbol=${binanceSymbol}&period=${period}&limit=${limit}`, [])
     ]);
   }
 
@@ -329,11 +354,12 @@ async function fetchOrderFlow(period, limit = SCORE_WINDOW) {
   const liveOi = liveOiData && liveOiData.openInterest ? parseFloat(liveOiData.openInterest) : null;
 
   return {
+    symbolKey,
     latest: rows[rows.length - 1],
     history: rows.slice(-5).reverse(),
     liveCandle,
     liveOi,
-    provider: PRICE_PROVIDER,
+    provider: priceProvider,
     providerLabel: provider.label,
     freshness: {
       candleAgeMin: candleAgeMin != null ? Math.round(candleAgeMin * 10) / 10 : null,
@@ -489,7 +515,8 @@ function classifyBias(m) {
 // Widget vẫn dùng OANDA:XAUUSD (spot). Lưu ý: khi provider giá là Binance XAUTUSDT
 // hoặc Yahoo GC=F, giá hiển thị ở widget có thể lệch vài USD so với giá chấm điểm
 // (basis futures/spot + premium token vàng). Đó là lệch nguồn, không phải lỗi widget.
-function renderTradingViewWidget(interval) {
+function renderTradingViewWidget(interval, symbolKey = activeSymbol) {
+  const sym = SYMBOLS[symbolKey] || SYMBOLS.XAU;
   const container = document.getElementById("tv-widget-container");
   if (!container) return;
   container.innerHTML = "";
@@ -509,7 +536,7 @@ function renderTradingViewWidget(interval) {
     width: "100%",
     isTransparent: true,
     height: 360,
-    symbol: "OANDA:XAUUSD",
+    symbol: sym.tvSymbol,
     showIntervalTabs: false,
     displayMode: "single",
     locale: "vi_VN",
@@ -545,14 +572,16 @@ function getBadgeText(verdict) {
 }
 
 function renderActiveView() {
-  const data = cache[activeTf];
+  const data = cache[`${activeSymbol}:${activeTf}`];
   if (!data) return;
 
   const { latest, history } = data;
   const tfName = TF_LABELS[activeTf];
+  const sym = SYMBOLS[activeSymbol] || SYMBOLS.XAU;
 
+  document.getElementById("price-label").textContent = sym.priceLabel;
   if (livePrice !== null) {
-    document.getElementById("live-price").textContent = `$${livePrice.toFixed(2)}`;
+    document.getElementById("live-price").textContent = `${sym.pricePrefix}${livePrice.toFixed(sym.decimals)}`;
   }
 
   document.getElementById("active-tf-label").textContent = tfName;
@@ -567,7 +596,7 @@ function renderActiveView() {
   if (data.liveCandle) {
     reason += ` Nến đang chạy $${data.liveCandle.price.toFixed(2)} — tạm thời ${data.liveCandle.provisionalBias.shortLabel}, chưa đóng nến nên chưa tính vào kết luận.`;
   }
-  if (!PROVIDERS[PRICE_PROVIDER].hasOrderFlow) {
+  if (!PROVIDERS[data.provider].hasOrderFlow) {
     reason += ` Nguồn giá ${data.providerLabel} không có order flow — chỉ chấm theo giá + EMA.`;
   }
   document.getElementById("verdict-reason").textContent = reason;
@@ -638,7 +667,7 @@ function renderActiveView() {
 function renderMTF() {
   TIMEFRAMES.forEach(tf => {
     const el = document.getElementById(`mtf-${tf}`);
-    const data = cache[tf];
+    const data = cache[`${activeSymbol}:${tf}`];
     if (!el || !data) return;
     el.textContent = data.latest.bias.shortLabel;
     el.className = `tag ${data.latest.bias.cssClass}`;
@@ -651,14 +680,15 @@ async function updateAll() {
   errEl.classList.add("hidden");
 
   try {
-    const provider = PROVIDERS[PRICE_PROVIDER] || PROVIDERS.binance;
+    const sym = SYMBOLS[activeSymbol] || SYMBOLS.XAU;
+    const provider = PROVIDERS[sym.provider] || PROVIDERS.binance;
     const tfResults = await Promise.all(
-      TIMEFRAMES.map(async tf => [tf, await fetchOrderFlow(tf, SCORE_WINDOW)])
+      TIMEFRAMES.map(async tf => [tf, await fetchOrderFlow(tf, SCORE_WINDOW, activeSymbol)])
     );
 
     // Giá live: Binance lấy từ ticker; provider khác lấy từ nến đang chạy / nến đóng gần nhất.
     if (provider.hasOrderFlow) {
-      const priceData = await fetchJson(`${FAPI_BASE}/fapi/v1/ticker/price?symbol=${SYMBOL}`);
+      const priceData = await fetchJson(`${FAPI_BASE}/fapi/v1/ticker/price?symbol=${sym.binanceSymbol}`);
       livePrice = parseFloat(priceData.price);
     } else {
       const d = tfResults.find(([tf]) => tf === activeTf);
@@ -667,14 +697,14 @@ async function updateAll() {
     }
 
     tfResults.forEach(([tf, data]) => {
-      cache[tf] = data;
+      cache[`${activeSymbol}:${tf}`] = data;
     });
 
     renderMTF();
     renderActiveView();
 
     // Độ tươi dữ liệu của khung đang xem.
-    const f = cache[activeTf] ? cache[activeTf].freshness : null;
+    const f = cache[`${activeSymbol}:${activeTf}`] ? cache[`${activeSymbol}:${activeTf}`].freshness : null;
     const staleNote = f && f.stale ? " • DỮ LIỆU CŨ" : "";
     const ageNote = f && f.candleAgeMin != null
       ? ` • Nến ${TF_LABELS[activeTf]} đóng gần nhất cách đây ${f.candleAgeMin} phút`
@@ -683,7 +713,7 @@ async function updateAll() {
       ? ` • Order flow mới nhất cách đây ${f.orderFlowAgeMin} phút`
       : "";
     document.getElementById("last-updated").textContent =
-      `Cập nhật lúc ${new Date().toLocaleTimeString("vi-VN")} • Nguồn ${cache[activeTf].providerLabel}${ageNote}${ofNote}${staleNote}`;
+      `Cập nhật lúc ${new Date().toLocaleTimeString("vi-VN")} • ${sym.label} • Nguồn ${cache[`${activeSymbol}:${activeTf}`].providerLabel}${ageNote}${ofNote}${staleNote}`;
   } catch (err) {
     console.error(err);
     errEl.textContent = `Lỗi lấy dữ liệu Order Flow: ${err.message}. Kiểm tra mạng hoặc thử lại.`;
@@ -724,9 +754,108 @@ function ensureTfUI() {
   }
 }
 
+// --- TƯƠNG QUAN XAU–DXY (nút Check, chạy khi bấm, không tự chạy) ---
+// Đo bằng hệ số Pearson trên log-return của 100 nến H1 ĐÃ ĐÓNG gần nhất.
+// Vì sao H1/100 nến: tương quan trên M5/M15 rất nhiễu (vài giờ), còn quy luật
+// nghịch DXY–Vàng trong bài của user là quy luật chu kỳ dài (tháng/năm), nên
+// H1/100 nến (~4 ngày) là điểm cân bằng: đủ dài để thấy xu hướng, đủ ngắn để
+// phản ánh nhịp hiện tại. Đây là ĐO LƯỜNG, không phải tín hiệu mua/bán.
+const CORR_WINDOW = 100;      // số nến H1 đóng dùng để tính
+const CORR_TF = "1h";
+function pearson(xs, ys) {
+  const n = Math.min(xs.length, ys.length);
+  if (n < 10) return null;
+  const mx = xs.reduce((a, b) => a + b, 0) / n;
+  const my = ys.reduce((a, b) => a + b, 0) / n;
+  let sxy = 0, sxx = 0, syy = 0;
+  for (let i = 0; i < n; i++) {
+    const dx = xs[i] - mx, dy = ys[i] - my;
+    sxy += dx * dy; sxx += dx * dx; syy += dy * dy;
+  }
+  if (sxx === 0 || syy === 0) return null;
+  return sxy / Math.sqrt(sxx * syy);
+}
+function classifyCorrelation(r) {
+  if (r === null) return { label: "KHÔNG TÍNH ĐƯỢC", cssClass: "neutral" };
+  if (r <= -0.7) return { label: "NGHỊCH MẠNH", cssClass: "bear" };
+  if (r <= -0.3) return { label: "NGHỊCH VỪA", cssClass: "bear" };
+  if (r < 0.3) return { label: "YẾU / KHÔNG RÕ", cssClass: "neutral" };
+  if (r < 0.7) return { label: "THUẬN VỪA", cssClass: "bull" };
+  return { label: "THUẬN MẠNH", cssClass: "bull" };
+}
+function trendSummary(candles) {
+  // candles: nến đóng cũ -> mới. Trả về % đổi 3 nến + vị trí so với EMA20.
+  if (!candles || candles.length < 25) return null;
+  const closes = candles.map(c => c.close);
+  const ema = calcEMA(closes, 20);
+  const last = closes[closes.length - 1];
+  const prev3 = closes[closes.length - 4];
+  return {
+    price: last,
+    change3Pct: ((last - prev3) / prev3) * 100,
+    vsEmaPct: ((last - ema[ema.length - 1]) / ema[ema.length - 1]) * 100,
+    aboveEma: last > ema[ema.length - 1]
+  };
+}
+async function checkCorrelation() {
+  const el = document.getElementById("corr-result");
+  const btn = document.getElementById("corr-btn");
+  el.textContent = "Đang lấy 100 nến H1 của XAU (Binance) và DXY (Yahoo)...";
+  el.className = "corr-result";
+  btn.disabled = true;
+  try {
+    const [xauK, dxyK] = await Promise.all([
+      fetchKlines("binance", CORR_TF, EMA_WARMUP_CANDLES),
+      fetchKlines("yahoo", CORR_TF, EMA_WARMUP_CANDLES, "DX-Y.NYB")
+    ]);
+    const now = Date.now();
+    const xauClosed = xauK.filter(k => k.closeTime < now).slice(-CORR_WINDOW);
+    const dxyClosed = dxyK.filter(k => k.closeTime < now).slice(-CORR_WINDOW);
+    const dxyByTime = new Map(dxyClosed.map(k => [k.openTime, k.close]));
+    const pairs = xauClosed
+      .filter(k => dxyByTime.has(k.openTime))
+      .map(k => [k.close, dxyByTime.get(k.openTime)]);
+    if (pairs.length < 30) throw new Error(`Chỉ khớp được ${pairs.length} nến chung XAU–DXY (cần ≥ 30). DXY Yahoo có thể thiếu dữ liệu H1.`);
+    const xauRet = [], dxyRet = [];
+    for (let i = 1; i < pairs.length; i++) {
+      xauRet.push(Math.log(pairs[i][0] / pairs[i - 1][0]));
+      dxyRet.push(Math.log(pairs[i][1] / pairs[i - 1][1]));
+    }
+    const r = pearson(xauRet, dxyRet);
+    const cls = classifyCorrelation(r);
+    // % nến 2 bên đi cùng chiều (dấu return giống nhau).
+    let sameDir = 0;
+    for (let i = 0; i < xauRet.length; i++) if (Math.sign(xauRet[i]) === Math.sign(dxyRet[i]) && xauRet[i] !== 0) sameDir++;
+    const sameDirPct = (sameDir / xauRet.length) * 100;
+    const xauT = trendSummary(xauClosed);
+    const dxyT = trendSummary(dxyClosed);
+    const fmt = (t, unit) => t
+      ? `${unit}${t.price.toFixed(2)} • 3 nến ${t.change3Pct >= 0 ? "+" : ""}${t.change3Pct.toFixed(2)}% • ${t.aboveEma ? "trên" : "dưới"} EMA20 (${t.vsEmaPct >= 0 ? "+" : ""}${t.vsEmaPct.toFixed(2)}%)`
+      : "không đủ nến";
+    let verdict;
+    if (r !== null && r <= -0.3 && xauT && dxyT && Math.sign(xauT.change3Pct) !== Math.sign(dxyT.change3Pct)) {
+      verdict = "ĐỒNG THUẬN NGHỊCH: DXY và Vàng đang đi ngược nhau đúng quy luật bập bênh — bên mạnh lên, bên yếu đi.";
+    } else if (r !== null && r >= 0.3) {
+      verdict = "LỆCH PHA — CÙNG CHIỀU: DXY và Vàng đang đi cùng hướng. Thường gặp lúc hoảng loạn (cả 2 cùng là nơi trú ẩn) hoặc khi lực mua vàng của ngân hàng trung ương át quy luật USD. Đừng ép theo quy luật nghịch lúc này.";
+    } else if (r !== null && Math.abs(r) < 0.3) {
+      verdict = "KHÔNG RÕ XU HƯỚNG CHUNG: tương quan yếu — DXY không phải động lực chính của Vàng trong 100 nến H1 vừa qua.";
+    } else {
+      verdict = "Chưa đủ dữ kiện để kết luận.";
+    }
+    el.innerHTML = `<strong class="tag ${cls.cssClass}">r = ${r !== null ? r.toFixed(2) : "—"} • ${cls.label}</strong><br>`
+      + `Khung H1 • ${pairs.length} nến đóng chung • ${sameDirPct.toFixed(0)}% nến đi cùng chiều.<br>`
+      + `XAU: ${fmt(xauT, "$")}<br>DXY: ${fmt(dxyT, "")}<br>${verdict}`;
+  } catch (err) {
+    console.error(err);
+    el.textContent = `Không check được tương quan: ${err.message}`;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 // --- EXPORT CHO TEST (Node) ---
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { classifyBias, calcEMA, PRICE_MOVE_THRESH, computeMetrics, alignByTimestamp };
+  module.exports = { classifyBias, calcEMA, PRICE_MOVE_THRESH, computeMetrics, alignByTimestamp, pearson, classifyCorrelation, trendSummary };
 }
 
 // --- EVENTS + INIT (chỉ chạy trong trình duyệt) ---
@@ -746,6 +875,23 @@ if (typeof document !== "undefined") {
     updateAll();
     renderTradingViewWidget(activeTf);
   });
+
+  // Chuyển mã XAU / BTC / DXY: cache giữ theo từng mã nên bấm qua lại không mất dữ liệu.
+  document.getElementById("symbol-buttons").addEventListener("click", e => {
+    const btn = e.target.closest(".symbol-btn");
+    if (!btn) return;
+    document.querySelectorAll(".symbol-btn").forEach(b => b.classList.remove("active"));
+    btn.classList.add("active");
+    activeSymbol = btn.dataset.symbol;
+    document.getElementById("subtitle").textContent =
+      activeSymbol === "XAU" ? "Order Flow: Binance Futures XAUTUSDT • Consensus: TradingView OANDA:XAUUSD"
+      : activeSymbol === "BTC" ? "Order Flow: Binance Futures BTCUSDT • Consensus: TradingView BINANCE:BTCUSDT"
+      : "Giá: Yahoo DX-Y.NYB (chỉ giá + EMA, không có order flow) • Consensus: TradingView TVC:DXY";
+    updateAll();
+    renderTradingViewWidget(activeTf, activeSymbol);
+  });
+
+  document.getElementById("corr-btn").addEventListener("click", checkCorrelation);
 
   // Init
   updateAll();

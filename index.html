@@ -11,16 +11,21 @@
     <header class="topbar">
       <div>
         <h1>XAUUSD ORDER FLOW &amp; CONSENSUS</h1>
-        <p class="subtitle">Order Flow: Binance Futures <code>XAUTUSDT</code> • Consensus: TradingView <code>OANDA:XAUUSD</code></p>
+        <p class="subtitle" id="subtitle">Order Flow: Binance Futures <code>XAUTUSDT</code> • Consensus: TradingView <code>OANDA:XAUUSD</code></p>
       </div>
       <div class="price-box">
-        <span class="label">GIÁ XAUTUSDT (SPOT GOLD 1:1)</span>
+        <span class="label" id="price-label">GIÁ XAUTUSDT (SPOT GOLD 1:1)</span>
         <span id="live-price" class="price">---.--</span>
         <span id="last-updated" class="updated">Đang tải...</span>
       </div>
     </header>
 
     <section class="controls">
+      <div class="symbol-group" id="symbol-buttons">
+        <button class="symbol-btn active" data-symbol="XAU">XAUUSD</button>
+        <button class="symbol-btn" data-symbol="BTC">BTCUSD</button>
+        <button class="symbol-btn" data-symbol="DXY">DXY</button>
+      </div>
       <div class="tf-group" id="tf-buttons">
         <button class="tf-btn active" data-tf="5m">M5</button>
         <button class="tf-btn" data-tf="15m">M15</button>
@@ -70,6 +75,14 @@
       </div>
     </section>
 
+    <section class="corr-panel">
+      <div class="corr-head">
+        <span class="label">TƯƠNG QUAN XAU – DXY (KHUNG H1, 100 NẾN ĐÓNG)</span>
+        <button id="corr-btn" class="corr-btn">Check tương quan</button>
+      </div>
+      <p id="corr-result" class="corr-result">Bấm nút để đo hệ số tương quan Pearson giữa log-return của XAU và DXY trên 100 nến H1 đã đóng. Quy luật chung là nghịch (DXY lên, Vàng xuống), nhưng lúc hoảng loạn hoặc khi ngân hàng trung ương mua vàng mạnh, 2 bên có thể đi cùng chiều.</p>
+    </section>
+
     <section class="metrics-grid">
       <div class="card">
         <span class="label">TAKER BUY / SELL RATIO</span>
@@ -110,6 +123,6 @@
     </section>
   </div>
 
-  <script src="app.js?v=4"></script>
+  <script src="app.js?v=5"></script>
 </body>
 </html>
