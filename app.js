@@ -140,10 +140,10 @@ function resampleCandles(candles, factor) {
   return out;
 }
 
-async function fetchKlines(provider, interval, limit = EMA_WARMUP_CANDLES, yahooSymbol = "GC=F") {
+async function fetchKlines(provider, interval, limit = EMA_WARMUP_CANDLES, yahooSymbol = "GC=F", binanceSymbol = SYMBOL) {
   if (provider === "binance") {
     const raw = await fetchJson(
-      `${FAPI_BASE}/fapi/v1/klines?symbol=${SYMBOL}&interval=${interval}&limit=${limit}`
+      `${FAPI_BASE}/fapi/v1/klines?symbol=${binanceSymbol}&interval=${interval}&limit=${limit}`
     );
     if (!Array.isArray(raw) || !raw.length) throw new Error(`Không có dữ liệu nến cho khung ${interval}`);
     return raw.map(k => ({
@@ -242,7 +242,7 @@ async function fetchOrderFlow(period, limit = SCORE_WINDOW, symbolKey = activeSy
   const tfMs = TF_MINUTES[period] * 60000;
   const now = Date.now();
 
-  const klines = await fetchKlines(priceProvider, period, EMA_WARMUP_CANDLES, sym.yahooSymbol || "GC=F");
+  const klines = await fetchKlines(priceProvider, period, EMA_WARMUP_CANDLES, sym.yahooSymbol || "GC=F", binanceSymbol);
 
   // Order flow CHỈ có ở Binance futures. Provider khác: mảng rỗng -> hasOI=false,
   // taker/top/retail về mặc định trung tính, scoring chỉ còn giá + EMA.
