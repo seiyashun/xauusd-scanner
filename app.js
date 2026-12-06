@@ -49,7 +49,7 @@ const PROVIDERS = {
   twelve:  { label: "Twelve Data XAU/USD", hasOrderFlow: false, symbol: "XAU/USD" }
 };
 
-let activeTf = "30m";
+let activeTf = "5m"; // mặc định xem M5 trước, rồi M15, M30...
 let cache = {};
 let livePrice = null;
 
@@ -693,27 +693,33 @@ async function updateAll() {
 
 // Thêm nút M5/M15 và ô MTF tương ứng nếu index.html chưa có (giữ file HTML gốc nguyên).
 function ensureTfUI() {
+  // Sắp xếp lại nút khung theo đúng thứ tự TIMEFRAMES (M5, M15, M30, H1, H4).
+  // appendChild() trên nút đã có sẽ DI CHUYỂN nút đó về cuối, nên lặp theo
+  // TIMEFRAMES sẽ xếp đúng thứ tự — khác với v2.0 chỉ append nút mới vào cuối.
   const group = document.getElementById("tf-buttons");
   if (group) {
     TIMEFRAMES.forEach(tf => {
-      if (!group.querySelector(`[data-tf="${tf}"]`)) {
-        const btn = document.createElement("button");
+      let btn = group.querySelector(`[data-tf="${tf}"]`);
+      if (!btn) {
+        btn = document.createElement("button");
         btn.className = "tf-btn";
         btn.dataset.tf = tf;
         btn.textContent = TF_LABELS[tf];
-        group.appendChild(btn);
       }
+      btn.classList.toggle("active", tf === activeTf);
+      group.appendChild(btn);
     });
   }
   const mtfGrid = document.querySelector(".mtf-grid");
   if (mtfGrid) {
     TIMEFRAMES.forEach(tf => {
-      if (!document.getElementById(`mtf-${tf}`)) {
-        const item = document.createElement("div");
+      let item = document.getElementById(`mtf-${tf}`)?.closest(".mtf-item");
+      if (!item) {
+        item = document.createElement("div");
         item.className = "mtf-item";
         item.innerHTML = `<span>${TF_LABELS[tf]}</span><strong id="mtf-${tf}" class="tag neutral">---</strong>`;
-        mtfGrid.appendChild(item);
       }
+      mtfGrid.appendChild(item);
     });
   }
 }

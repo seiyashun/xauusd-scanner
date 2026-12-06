@@ -22,7 +22,9 @@
 
     <section class="controls">
       <div class="tf-group" id="tf-buttons">
-        <button class="tf-btn active" data-tf="30m">M30</button>
+        <button class="tf-btn active" data-tf="5m">M5</button>
+        <button class="tf-btn" data-tf="15m">M15</button>
+        <button class="tf-btn" data-tf="30m">M30</button>
         <button class="tf-btn" data-tf="1h">H1</button>
         <button class="tf-btn" data-tf="4h">H4</button>
       </div>
@@ -34,7 +36,7 @@
     <section class="main-grid">
       <!-- Cột trái: Verdict từ Order Flow + MTF -->
       <div class="verdict-card">
-        <span class="label">KẾT LUẬN DÒNG LỆNH KHUNG <strong id="active-tf-label">M30</strong></span>
+        <span class="label">KẾT LUẬN DÒNG LỆNH KHUNG <strong id="active-tf-label">M5</strong></span>
         <div id="verdict-badge" class="verdict-badge neutral">ĐANG QUÉT...</div>
         <p id="verdict-reason" class="verdict-reason">Đang tải thống kê BUY / SELL từ Binance Futures...</p>
 
@@ -52,6 +54,8 @@
         <div class="mtf-panel">
           <span class="label">ĐỒNG THUẬN DÒNG LỆNH ĐA KHUNG (MTF)</span>
           <div class="mtf-grid">
+            <div class="mtf-item"><span>M5</span><strong id="mtf-5m" class="tag neutral">---</strong></div>
+            <div class="mtf-item"><span>M15</span><strong id="mtf-15m" class="tag neutral">---</strong></div>
             <div class="mtf-item"><span>M30</span><strong id="mtf-30m" class="tag neutral">---</strong></div>
             <div class="mtf-item"><span>H1</span><strong id="mtf-1h" class="tag neutral">---</strong></div>
             <div class="mtf-item"><span>H4</span><strong id="mtf-4h" class="tag neutral">---</strong></div>
@@ -61,7 +65,7 @@
 
       <!-- Cột phải: TradingView Technical Consensus (26 chỉ báo) -->
       <div class="tv-card">
-        <span class="label">TRADINGVIEW CONSENSUS (OANDA:XAUUSD • <strong id="tv-tf-label">M30</strong>)</span>
+        <span class="label">TRADINGVIEW CONSENSUS (OANDA:XAUUSD • <strong id="tv-tf-label">M5</strong>)</span>
         <div id="tv-widget-container" class="tv-container"></div>
       </div>
     </section>
@@ -85,7 +89,7 @@
     </section>
 
     <section class="table-section">
-      <h2>LỊCH SỬ 5 PHIÊN DÒNG LỆNH GẦN NHẤT (<span id="table-tf-label">M30</span>)</h2>
+      <h2>LỊCH SỬ 5 PHIÊN DÒNG LỆNH GẦN NHẤT (<span id="table-tf-label">M5</span>)</h2>
       <div class="table-wrap">
         <table>
           <thead>
@@ -106,6 +110,6 @@
     </section>
   </div>
 
-  <script src="app.js?v=3"></script>
+  <script src="app.js?v=4"></script>
 </body>
 </html>
