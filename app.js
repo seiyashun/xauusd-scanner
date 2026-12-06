@@ -1,4 +1,4 @@
-// XAUUSD Scanner v2 (DRAFT — chưa push lên GitHub)
+// XAUUSD Scanner v2 — Binance XAUTUSDT primary, M5/M15, closed-candle-only scoring
 // Thay đổi so với v1:
 //  1. Thêm M5, M15; ngưỡng biến động 3 nến co theo căn thời gian (xem PRICE_MOVE_THRESH).
 //  2. Tách nguồn giá thành "provider": Binance XAUTUSDT (mặc định, giữ nguyên
