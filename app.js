@@ -360,7 +360,7 @@ async function fetchOrderFlow(period, limit = SCORE_WINDOW, symbolKey = activeSy
     liveCandle,
     liveOi,
     provider: priceProvider,
-    providerLabel: provider.label,
+    providerLabel: provider.hasOrderFlow ? `Binance ${binanceSymbol}` : provider.label,
     freshness: {
       candleAgeMin: candleAgeMin != null ? Math.round(candleAgeMin * 10) / 10 : null,
       orderFlowAgeMin: orderFlowAgeMin != null ? Math.round(orderFlowAgeMin * 10) / 10 : null,
@@ -517,6 +517,8 @@ function classifyBias(m) {
 // (basis futures/spot + premium token vàng). Đó là lệch nguồn, không phải lỗi widget.
 function renderTradingViewWidget(interval, symbolKey = activeSymbol) {
   const sym = SYMBOLS[symbolKey] || SYMBOLS.XAU;
+  const tvSymEl = document.getElementById("tv-symbol-label");
+  if (tvSymEl) tvSymEl.textContent = sym.tvSymbol;
   const container = document.getElementById("tv-widget-container");
   if (!container) return;
   container.innerHTML = "";
@@ -883,6 +885,10 @@ if (typeof document !== "undefined") {
     document.querySelectorAll(".symbol-btn").forEach(b => b.classList.remove("active"));
     btn.classList.add("active");
     activeSymbol = btn.dataset.symbol;
+    document.getElementById("verdict-badge").textContent = "ĐANG QUÉT...";
+    document.getElementById("verdict-badge").className = "verdict-badge neutral";
+    document.getElementById("live-price").textContent = "---.--";
+    document.getElementById("last-updated").textContent = `Đang tải dữ liệu ${SYMBOLS[activeSymbol].label}...`;
     document.getElementById("subtitle").textContent =
       activeSymbol === "XAU" ? "Order Flow: Binance Futures XAUTUSDT • Consensus: TradingView OANDA:XAUUSD"
       : activeSymbol === "BTC" ? "Order Flow: Binance Futures BTCUSDT • Consensus: TradingView BINANCE:BTCUSDT"
