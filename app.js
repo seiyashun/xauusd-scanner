@@ -1,14 +1,59 @@
-const SYMBOL = "XAUTUSDT";
+// XAUUSD Scanner v2 (DRAFT — chưa push lên GitHub)
+// Thay đổi so với v1:
+//  1. Thêm M5, M15; ngưỡng biến động 3 nến co theo căn thời gian (xem PRICE_MOVE_THRESH).
+//  2. Tách nguồn giá thành "provider": Binance XAUTUSDT (mặc định, giữ nguyên
+//     order flow) / Yahoo GC=F / Twelve Data XAU/USD. Chỉ Binance mới có OI,
+//     taker, top-trader, retail — các provider khác chỉ có giá, scoring tự
+//     hạ cấp về giá + EMA.
+//  3. Kết luận (verdict) CHỈ chấm trên nến ĐÃ ĐÓNG. Nến đang chạy chỉ hiển thị
+//     riêng dạng "tạm thời", không tính vào badge.
+//  4. EMA20 warm-up trên 120 nến thay vì 34 nến; chỉ chấm 24 nến đóng gần nhất.
+//  5. Kiểm tra độ tươi dữ liệu (staleness): tuổi của nến đóng gần nhất và của
+//     dữ liệu order-flow; quá cũ thì gắn cờ DỮ LIỆU CŨ ở dòng cập nhật.
+//  6. alignByTimestamp() có giới hạn tuổi tối đa — dữ liệu quá cũ không còn
+//     được dùng lén nữa. top/retail chuyển sang fetchJsonSafe: một endpoint
+//     ratio hỏng không còn giết cả lần cập nhật.
+// UI contract giữ nguyên: cùng element ID, cùng nhãn verdict, index.html
+// không cần sửa (nút M5/M15 và ô MTF được tạo thêm bằng JS nếu chưa có).
+
+// --- CẤU HÌNH PROVIDER GIÁ ---
+// Đổi PRICE_PROVIDER để đổi nguồn giá chính. Mặc định "binance" để giữ order flow.
+// "yahoo"  : GC=F là COMEX gold futures, KHÔNG phải spot XAUUSD — chênh (basis)
+//            với spot thường vài chục USD; và Yahoo KHÔNG trả dữ liệu cho XAUUSD=X
+//            (đã kiểm chứng qua tài liệu tháng 9/2026), nên đừng đổi symbol sang XAUUSD=X.
+//            Yahoo cũng không gửi header CORS, nên phải đi qua proxy.cors.dev.
+// "twelve": XAU/USD spot thật, nhưng CẦN API key (điền TWELVE_API_KEY bên dưới)
+//            và free tier chỉ 800 request/ngày, 8/phút.
+const PRICE_PROVIDER = "binance"; // "binance" | "yahoo" | "twelve"
+const TWELVE_API_KEY = ""; // <-- điền key Twelve Data nếu dùng provider "twelve"
+const CORS_PROXY = "https://proxy.cors.dev/"; // proxy CORS công khai, không cần key
+
+const SYMBOL = "XAUTUSDT"; // chỉ dùng cho provider Binance
 const FAPI_BASE = "https://fapi.binance.com";
-const TIMEFRAMES = ["30m", "1h", "4h"];
-const TF_LABELS = { "30m": "M30", "1h": "H1", "4h": "H4" };
-const PRICE_MOVE_THRESH = { "30m": 0.35, "1h": 0.55, "4h": 0.95 }; // % biến động 3 nến
+const TIMEFRAMES = ["5m", "15m", "30m", "1h", "4h"];
+const TF_LABELS = { "5m": "M5", "15m": "M15", "30m": "M30", "1h": "H1", "4h": "H4" };
+const TF_MINUTES = { "5m": 5, "15m": 15, "30m": 30, "1h": 60, "4h": 240 };
+// Ngưỡng % biến động 3 nến, co theo căn bậc hai của thời gian (độ lệch chuẩn của
+// biến động giá tăng ~ sqrt(thời gian), không tăng tuyến tính):
+//   M30 0.35% (gốc v1, 3 nến = 90 phút) -> M15 (45 phút): 0.35*sqrt(0.5)=0.25%
+//   -> M5 (15 phút): 0.35*sqrt(1/6)=0.14% ~ làm tròn 0.15%.
+// Ở vàng ~$4.000: M5 0.15% ≈ $6, M15 0.25% ≈ $10, M30 0.35% ≈ $14,
+// H1 0.55% ≈ $22, H4 0.95% ≈ $38. % tự co giãn theo giá, không cần sửa khi vàng đổi giá.
+const PRICE_MOVE_THRESH = { "5m": 0.15, "15m": 0.25, "30m": 0.35, "1h": 0.55, "4h": 0.95 };
+const EMA_WARMUP_CANDLES = 120; // số nến lấy về để warm-up EMA20 (v1 chỉ lấy 34)
+const SCORE_WINDOW = 24;         // số nến ĐÃ ĐÓNG gần nhất được chấm điểm
+
+const PROVIDERS = {
+  binance: { label: "Binance XAUTUSDT", hasOrderFlow: true },
+  yahoo:   { label: "Yahoo GC=F (COMEX futures)", hasOrderFlow: false, symbol: "GC=F" },
+  twelve:  { label: "Twelve Data XAU/USD", hasOrderFlow: false, symbol: "XAU/USD" }
+};
 
 let activeTf = "30m";
 let cache = {};
 let livePrice = null;
 
-// --- API FETCH (BINANCE FUTURES PUBLIC DATA) ---
+// --- API FETCH ---
 async function fetchJson(url) {
   const res = await fetch(url);
   if (!res.ok) throw new Error(`HTTP ${res.status} (${url.split("?")[0]})`);
@@ -34,10 +79,12 @@ function calcEMA(values, period = 20) {
   return ema;
 }
 
-function alignByTimestamp(sourceArr, targetTs) {
+// Tìm item gần timestamp nhất, NHƯNG bỏ qua nếu quá cũ (maxAgeMs).
+// v1 không có giới hạn này nên dữ liệu ratio/OI cũ nhiều giờ vẫn được dùng lén.
+function alignByTimestamp(sourceArr, targetTs, maxAgeMs = Infinity) {
   if (!Array.isArray(sourceArr) || !sourceArr.length) return null;
   const target = Number(targetTs);
-  let best = sourceArr[sourceArr.length - 1];
+  let best = null;
   let minDiff = Infinity;
   for (const item of sourceArr) {
     const diff = Math.abs(Number(item.timestamp) - target);
@@ -46,138 +93,260 @@ function alignByTimestamp(sourceArr, targetTs) {
       best = item;
     }
   }
-  return best;
+  return minDiff <= maxAgeMs ? best : null;
 }
 
-async function fetchOrderFlow(period, limit = 24) {
-  const [klines, oiHist, liveOiData, taker, topPos, retailAcc] = await Promise.all([
-    fetchJson(`${FAPI_BASE}/fapi/v1/klines?symbol=${SYMBOL}&interval=${period}&limit=${limit + 10}`),
-    fetchJsonSafe(`${FAPI_BASE}/futures/data/openInterestHist?symbol=${SYMBOL}&period=${period}&limit=${limit}`, []),
-    fetchJsonSafe(`${FAPI_BASE}/fapi/v1/openInterest?symbol=${SYMBOL}`, null),
-    fetchJsonSafe(`${FAPI_BASE}/futures/data/takerlongshortRatio?symbol=${SYMBOL}&period=${period}&limit=${limit}`, []),
-    fetchJson(`${FAPI_BASE}/futures/data/topLongShortPositionRatio?symbol=${SYMBOL}&period=${period}&limit=${limit}`),
-    fetchJson(`${FAPI_BASE}/futures/data/globalLongShortAccountRatio?symbol=${SYMBOL}&period=${period}&limit=${limit}`)
-  ]);
+// --- PROVIDER NẾN: trả về mảng nến chuẩn hoá, cũ -> mới ---
+// Mỗi nến: { openTime, open, high, low, close, volume, closeTime } (ms, USD)
+const YAHOO_INTERVAL = { "5m": "5m", "15m": "15m", "30m": "30m", "1h": "60m", "4h": "1h" };
+const TWELVE_INTERVAL = { "5m": "5min", "15m": "15min", "30m": "30min", "1h": "1h", "4h": "4h" };
 
-  if (!Array.isArray(klines) || !klines.length) {
-    throw new Error(`Không có dữ liệu nến cho khung ${period}`);
+function resampleCandles(candles, factor) {
+  // Gộp `factor` nến liên tiếp thành 1 nến (dùng cho Yahoo 4h = 4 x 1h).
+  const out = [];
+  for (let i = 0; i + factor <= candles.length; i += factor) {
+    const g = candles.slice(i, i + factor);
+    out.push({
+      openTime: g[0].openTime,
+      open: g[0].open,
+      high: Math.max(...g.map(c => c.high)),
+      low: Math.min(...g.map(c => c.low)),
+      close: g[g.length - 1].close,
+      volume: g.reduce((s, c) => s + (c.volume || 0), 0),
+      closeTime: g[g.length - 1].closeTime
+    });
+  }
+  return out;
+}
+
+async function fetchKlines(provider, interval, limit = EMA_WARMUP_CANDLES) {
+  if (provider === "binance") {
+    const raw = await fetchJson(
+      `${FAPI_BASE}/fapi/v1/klines?symbol=${SYMBOL}&interval=${interval}&limit=${limit}`
+    );
+    if (!Array.isArray(raw) || !raw.length) throw new Error(`Không có dữ liệu nến cho khung ${interval}`);
+    return raw.map(k => ({
+      openTime: Number(k[0]), open: parseFloat(k[1]), high: parseFloat(k[2]),
+      low: parseFloat(k[3]), close: parseFloat(k[4]), volume: parseFloat(k[5]),
+      closeTime: Number(k[6]), takerBuyVol: parseFloat(k[9]) || 0
+    }));
   }
 
-  // 1. Tính EMA20 trên toàn bộ 34 nến
-  const closes = klines.map(k => parseFloat(k[4]));
-  const ema20Arr = calcEMA(closes, 20);
+  if (provider === "yahoo") {
+    // Yahoo không gửi header CORS nên fetch trực tiếp từ trình duyệt sẽ bị chặn;
+    // đi qua proxy.cors.dev (miễn phí, không cần key, ~600 req/phút/IP).
+    // range 5d cho M5/M15/M30 (đủ ~120 nến), 1mo cho H1/H4.
+    const range = TF_MINUTES[interval] <= 30 ? "5d" : "1mo";
+    const yahooInterval = YAHOO_INTERVAL[interval];
+    const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent("GC=F")}?range=${range}&interval=${yahooInterval}`;
+    const json = await fetchJson(CORS_PROXY + url);
+    const result = json && json.chart && json.chart.result && json.chart.result[0];
+    if (!result || !Array.isArray(result.timestamp)) {
+      throw new Error(`Yahoo không trả dữ liệu GC=F khung ${interval}: ${json && json.chart && json.chart.error ? json.chart.error.description : "rỗng"}`);
+    }
+    const q = result.indicators.quote[0];
+    let candles = result.timestamp.map((ts, i) => ({
+      openTime: ts * 1000,
+      open: q.open[i], high: q.high[i], low: q.low[i], close: q.close[i],
+      volume: q.volume[i] || 0,
+      closeTime: ts * 1000 + TF_MINUTES[interval] * 60000 - 1
+    })).filter(c => c.close != null && !Number.isNaN(c.close));
+    if (interval === "4h") candles = resampleCandles(candles, 4);
+    if (!candles.length) throw new Error(`Yahoo không có nến đóng cho khung ${interval}`);
+    return candles.slice(-limit);
+  }
 
-  // 2. Lấy 24 nến gần nhất (bao gồm cả nến đang chạy ở cuối mảng)
-  const startIdx = Math.max(0, klines.length - limit);
-  const recentKlines = klines.slice(startIdx);
-  const recentEma = ema20Arr.slice(startIdx);
+  if (provider === "twelve") {
+    if (!TWELVE_API_KEY) throw new Error("Provider Twelve Data cần API key — điền TWELVE_API_KEY ở đầu app.js");
+    const url = `https://api.twelvedata.com/time_series?symbol=${encodeURIComponent("XAU/USD")}&interval=${TWELVE_INTERVAL[interval]}&outputsize=${limit}&apikey=${TWELVE_API_KEY}`;
+    const json = await fetchJson(url);
+    if (!json || !Array.isArray(json.values)) {
+      throw new Error(`Twelve Data lỗi khung ${interval}: ${(json && (json.message || json.status)) || "rỗng"}`);
+    }
+    // Twelve trả mới -> cũ, đảo lại thành cũ -> mới.
+    return json.values.slice().reverse().map(v => {
+      const openTime = new Date(v.datetime).getTime();
+      return {
+        openTime, open: parseFloat(v.open), high: parseFloat(v.high),
+        low: parseFloat(v.low), close: parseFloat(v.close),
+        volume: parseFloat(v.volume) || 0,
+        closeTime: openTime + TF_MINUTES[interval] * 60000 - 1
+      };
+    });
+  }
+
+  throw new Error(`Provider giá không hỗ trợ: ${provider}`);
+}
+
+function computeMetrics(series, idx, period) {
+  const cur = series[idx];
+  const winStart = Math.max(0, idx - 19);
+  const windowSlice = series.slice(winStart, idx + 1);
+  const prev3 = series[Math.max(0, idx - 3)];
+  const recent3 = series.slice(Math.max(0, idx - 2), idx + 1);
+
+  const topMean = windowSlice.reduce((s, x) => s + x.topLongPct, 0) / windowSlice.length;
+  const takerAvg3 = recent3.reduce((s, x) => s + x.takerRatio, 0) / recent3.length;
+
+  const hasPrice = cur.price > 0 && cur.ema20 > 0 && prev3.price > 0;
+  const hasOI = cur.oi > 0 && prev3.oi > 0;
+
+  const priceChange3 = hasPrice ? ((cur.price - prev3.price) / prev3.price) * 100 : 0;
+  const oiChange3 = hasOI ? ((cur.oi - prev3.oi) / prev3.oi) * 100 : 0;
+
+  return {
+    period,
+    hasPrice,
+    hasOI,
+    price: cur.price,
+    ema20: cur.ema20,
+    priceChange3,
+    oiChange3,
+    takerRatio: cur.takerRatio,
+    takerAvg3,
+    topLongPct: cur.topLongPct,
+    topDelta: cur.topLongPct - topMean,
+    topChange3: cur.topLongPct - prev3.topLongPct,
+    retailLongPct: cur.retailLongPct,
+    retailChange3: cur.retailLongPct - prev3.retailLongPct
+  };
+}
+
+async function fetchOrderFlow(period, limit = SCORE_WINDOW) {
+  const provider = PROVIDERS[PRICE_PROVIDER] || PROVIDERS.binance;
+  const tfMs = TF_MINUTES[period] * 60000;
   const now = Date.now();
 
-  const series = recentKlines.map((k, i) => {
-    const ts = Number(k[0]);
-    const closeTime = Number(k[6]);
-    const isLive = now <= closeTime;
+  const klines = await fetchKlines(PRICE_PROVIDER, period, EMA_WARMUP_CANDLES);
 
-    // Ưu tiên takerlongshortRatio nếu nến đã đóng; nếu nến đang chạy thì tính trực tiếp từ k[5] & k[9]
-    const takerItem = taker.find(t => Number(t.timestamp) === ts);
+  // Order flow CHỈ có ở Binance futures. Provider khác: mảng rỗng -> hasOI=false,
+  // taker/top/retail về mặc định trung tính, scoring chỉ còn giá + EMA.
+  let oiHist = [], liveOiData = null, taker = [], topPos = [], retailAcc = [];
+  if (provider.hasOrderFlow) {
+    [oiHist, liveOiData, taker, topPos, retailAcc] = await Promise.all([
+      fetchJsonSafe(`${FAPI_BASE}/futures/data/openInterestHist?symbol=${SYMBOL}&period=${period}&limit=${limit}`, []),
+      fetchJsonSafe(`${FAPI_BASE}/fapi/v1/openInterest?symbol=${SYMBOL}`, null),
+      fetchJsonSafe(`${FAPI_BASE}/futures/data/takerlongshortRatio?symbol=${SYMBOL}&period=${period}&limit=${limit}`, []),
+      fetchJsonSafe(`${FAPI_BASE}/futures/data/topLongShortPositionRatio?symbol=${SYMBOL}&period=${period}&limit=${limit}`, []),
+      fetchJsonSafe(`${FAPI_BASE}/futures/data/globalLongShortAccountRatio?symbol=${SYMBOL}&period=${period}&limit=${limit}`, [])
+    ]);
+  }
+
+  // 1. EMA20 trên toàn bộ nến warm-up (120 nến). Với k = 2/21 ≈ 0.095, sau 120
+  //    nến trọng số của giá trị khởi tạo chỉ còn (1-k)^120 ≈ 0.000008 — EMA đã ổn định.
+  //    v1 chỉ lấy 34 nến và chấm từ nến thứ 11, lúc đó seed còn chiếm ~37% EMA.
+  const closes = klines.map(k => k.close);
+  const ema20Arr = calcEMA(closes, 20);
+
+  // 2. TÁCH nến đã đóng và nến đang chạy. Chỉ nến đã đóng mới được chấm điểm.
+  const closedIdx = [];
+  let liveKline = null;
+  klines.forEach((k, i) => {
+    if (k.closeTime < now) closedIdx.push(i);
+    else liveKline = { kline: k, ema20: ema20Arr[i] };
+  });
+  const scoredIdx = closedIdx.slice(-limit);
+
+  const buildRow = (k, ema20) => {
+    const ts = k.openTime;
+    const takerItem = provider.hasOrderFlow ? taker.find(t => Number(t.timestamp) === ts) : null;
     let buyVol, sellVol, takerRatio;
-
     if (takerItem) {
       buyVol = parseFloat(takerItem.buyVol);
       sellVol = parseFloat(takerItem.sellVol);
       takerRatio = parseFloat(takerItem.buySellRatio);
-    } else {
-      const totalVol = parseFloat(k[5]);
-      buyVol = parseFloat(k[9]);
-      sellVol = Math.max(0, totalVol - buyVol);
+    } else if (provider.hasOrderFlow) {
+      // Không có taker bucket khớp giờ: ước lượng từ volume nến (như v1) —
+      // k[9] của Binance là taker-buy volume của chính nến đó.
+      buyVol = k.takerBuyVol || 0;
+      sellVol = Math.max(0, k.volume - buyVol);
       takerRatio = sellVol > 0 ? buyVol / sellVol : (buyVol > 0 ? 2.0 : 1.0);
+    } else {
+      takerRatio = 1.0; buyVol = 0; sellVol = 0;
     }
-
     const totalVol = buyVol + sellVol;
     const buyPct = totalVol > 0 ? (buyVol / totalVol) * 100 : 50;
 
-    const topItem = alignByTimestamp(topPos, ts);
-    const retailItem = alignByTimestamp(retailAcc, ts);
+    // Giới hạn tuổi: ratio/OI lệch quá 1.5 khung + 5 phút thì coi như không có.
+    const maxAge = tfMs * 1.5 + 300000;
+    const topItem = alignByTimestamp(topPos, ts, maxAge);
+    const retailItem = alignByTimestamp(retailAcc, ts, maxAge);
 
-    // Lấy OI: ưu tiên lịch sử khớp giờ -> OI live (nếu là nến đang chạy) -> gần nhất
     const oiExact = oiHist.find(o => Number(o.timestamp) === ts);
     let oi = 0;
     if (oiExact) {
       oi = parseFloat(oiExact.sumOpenInterest);
-    } else if (isLive && liveOiData && liveOiData.openInterest) {
-      oi = parseFloat(liveOiData.openInterest);
     } else {
-      const oiFallback = alignByTimestamp(oiHist, ts);
+      const oiFallback = alignByTimestamp(oiHist, ts, maxAge);
       oi = oiFallback ? parseFloat(oiFallback.sumOpenInterest) : 0;
     }
 
     return {
       timestamp: ts,
-      isLive,
+      isLive: false,
       takerRatio,
       buyPct,
       sellPct: 100 - buyPct,
       topLongPct: topItem ? parseFloat(topItem.longAccount) * 100 : 50,
       retailLongPct: retailItem ? parseFloat(retailItem.longAccount) * 100 : 50,
       oi,
-      price: parseFloat(k[4]),
-      ema20: recentEma[i]
+      price: k.close,
+      ema20
     };
-  });
+  };
 
-  // 3. Tính Delta & chấm điểm
-  const rows = series.map((cur, idx) => {
-    const winStart = Math.max(0, idx - 19);
-    const windowSlice = series.slice(winStart, idx + 1);
-    const prev3 = series[Math.max(0, idx - 3)];
-    const recent3 = series.slice(Math.max(0, idx - 2), idx + 1);
+  const series = scoredIdx.map(i => buildRow(klines[i], ema20Arr[i]));
 
-    const topMean = windowSlice.reduce((s, x) => s + x.topLongPct, 0) / windowSlice.length;
-    const takerAvg3 = recent3.reduce((s, x) => s + x.takerRatio, 0) / recent3.length;
+  const rows = series.map((cur, idx) => ({
+    ...cur,
+    ...(() => {
+      const m = computeMetrics(series, idx, period);
+      return { takerAvg3: m.takerAvg3, priceChange3: m.priceChange3, oiChange3: m.oiChange3, topDelta: m.topDelta, bias: classifyBias(m) };
+    })()
+  }));
 
-    const hasPrice = cur.price > 0 && cur.ema20 > 0 && prev3.price > 0;
-    const hasOI = cur.oi > 0 && prev3.oi > 0;
-
-    const priceChange3 = hasPrice ? ((cur.price - prev3.price) / prev3.price) * 100 : 0;
-    const oiChange3 = hasOI ? ((cur.oi - prev3.oi) / prev3.oi) * 100 : 0;
-    const topDelta = cur.topLongPct - topMean;
-    const topChange3 = cur.topLongPct - prev3.topLongPct;
-    const retailChange3 = cur.retailLongPct - prev3.retailLongPct;
-
-    const metrics = {
-      period,
-      hasPrice,
-      hasOI,
-      price: cur.price,
-      ema20: cur.ema20,
-      priceChange3,
-      oiChange3,
-      takerRatio: cur.takerRatio,
-      takerAvg3,
-      topLongPct: cur.topLongPct,
-      topDelta,
-      topChange3,
-      retailLongPct: cur.retailLongPct,
-      retailChange3
+  // 3. Nến đang chạy: chỉ tính bias TẠM THỜI để hiển thị, không chấm vào kết luận.
+  let liveCandle = null;
+  if (liveKline && rows.length >= 4) {
+    const liveRow = { ...buildRow(liveKline.kline, liveKline.ema20), isLive: true, price: liveKline.kline.close };
+    const probeSeries = [...series.slice(-4), liveRow];
+    const m = computeMetrics(probeSeries, probeSeries.length - 1, period);
+    liveCandle = {
+      timestamp: liveKline.kline.openTime,
+      price: liveKline.kline.close,
+      provisionalBias: classifyBias(m),
+      closesAt: liveKline.kline.closeTime
     };
+  }
 
-    return {
-      ...cur,
-      takerAvg3,
-      priceChange3,
-      oiChange3,
-      topDelta,
-      bias: classifyBias(metrics)
-    };
-  });
+  // 4. Độ tươi dữ liệu.
+  const lastClosedTs = rows.length ? rows[rows.length - 1].timestamp : null;
+  const candleAgeMin = lastClosedTs != null ? (now - (lastClosedTs + tfMs)) / 60000 : null;
+  const ratioTs = [...taker, ...topPos, ...retailAcc].map(x => Number(x.timestamp)).filter(Boolean);
+  const orderFlowAgeMin = ratioTs.length ? (now - Math.max(...ratioTs)) / 60000 : null;
+  const candleStale = candleAgeMin != null && candleAgeMin > TF_MINUTES[period] * 1.5 + 2;
+  const orderFlowStale = provider.hasOrderFlow && orderFlowAgeMin != null && orderFlowAgeMin > 15;
+  const liveOi = liveOiData && liveOiData.openInterest ? parseFloat(liveOiData.openInterest) : null;
 
   return {
     latest: rows[rows.length - 1],
-    history: rows.slice(-5).reverse()
+    history: rows.slice(-5).reverse(),
+    liveCandle,
+    liveOi,
+    provider: PRICE_PROVIDER,
+    providerLabel: provider.label,
+    freshness: {
+      candleAgeMin: candleAgeMin != null ? Math.round(candleAgeMin * 10) / 10 : null,
+      orderFlowAgeMin: orderFlowAgeMin != null ? Math.round(orderFlowAgeMin * 10) / 10 : null,
+      stale: candleStale || orderFlowStale,
+      candleStale,
+      orderFlowStale
+    }
   };
 }
 
 // --- SCORING ENGINE V2 (PRICE + OI + DELTA ORDER FLOW) ---
+// Giữ nguyên logic v1, chỉ thêm ngưỡng cho M5/M15 (xem PRICE_MOVE_THRESH).
 function classifyBias(m) {
   const thresh = PRICE_MOVE_THRESH[m.period] || 0.45;
   const belowEma = m.hasPrice && m.price < m.ema20;
@@ -317,6 +486,9 @@ function classifyBias(m) {
 }
 
 // --- TRADINGVIEW TECHNICAL ANALYSIS WIDGET ---
+// Widget vẫn dùng OANDA:XAUUSD (spot). Lưu ý: khi provider giá là Binance XAUTUSDT
+// hoặc Yahoo GC=F, giá hiển thị ở widget có thể lệch vài USD so với giá chấm điểm
+// (basis futures/spot + premium token vàng). Đó là lệch nguồn, không phải lỗi widget.
 function renderTradingViewWidget(interval) {
   const container = document.getElementById("tv-widget-container");
   if (!container) return;
@@ -333,7 +505,7 @@ function renderTradingViewWidget(interval) {
   script.src = "https://s3.tradingview.com/external-embedding/embed-widget-technical-analysis.js";
   script.async = true;
   script.textContent = JSON.stringify({
-    interval: interval,
+    interval: interval, // TradingView chấp nhận "5m", "15m", "30m", "1h", "4h"
     width: "100%",
     isTransparent: true,
     height: 360,
@@ -387,13 +559,20 @@ function renderActiveView() {
   document.getElementById("tv-tf-label").textContent = tfName;
   document.getElementById("table-tf-label").textContent = tfName;
 
-  // Verdict badge
+  // Verdict badge — CHỈ từ nến đã đóng.
   const badge = document.getElementById("verdict-badge");
   badge.textContent = getBadgeText(latest.bias.verdict);
   badge.className = `verdict-badge ${latest.bias.cssClass}`;
-  document.getElementById("verdict-reason").textContent = latest.bias.reason;
+  let reason = latest.bias.reason;
+  if (data.liveCandle) {
+    reason += ` Nến đang chạy $${data.liveCandle.price.toFixed(2)} — tạm thời ${data.liveCandle.provisionalBias.shortLabel}, chưa đóng nến nên chưa tính vào kết luận.`;
+  }
+  if (!PROVIDERS[PRICE_PROVIDER].hasOrderFlow) {
+    reason += ` Nguồn giá ${data.providerLabel} không có order flow — chỉ chấm theo giá + EMA.`;
+  }
+  document.getElementById("verdict-reason").textContent = reason;
 
-  // Buy / Sell Ratio Bar
+  // Buy / Sell Ratio Bar (với provider không có order flow, buyPct = 50 trung tính)
   document.getElementById("taker-buy-pct").textContent = `${latest.buyPct.toFixed(1)}%`;
   document.getElementById("taker-sell-pct").textContent = `${latest.sellPct.toFixed(1)}%`;
   document.getElementById("taker-buy-bar").style.width = `${latest.buyPct}%`;
@@ -442,11 +621,11 @@ function renderActiveView() {
     retailStatus.className = "ind-status text-muted";
   }
 
-  // History Table
+  // History Table — chỉ nến đã đóng, không còn tag LIVE.
   const tbody = document.getElementById("history-tbody");
   tbody.innerHTML = history.map(row => `
     <tr>
-      <td>${formatTimeVN(row.timestamp)} ${row.isLive ? '<span class="tag neutral">LIVE</span>' : ''}</td>
+      <td>${formatTimeVN(row.timestamp)}</td>
       <td><strong>${row.takerRatio.toFixed(3)}</strong></td>
       <td class="${row.buyPct >= 50 ? "text-bull" : "text-bear"}">${row.buyPct.toFixed(1)}%</td>
       <td class="${row.topDelta >= 0 ? "text-bull" : "text-bear"}">${row.topLongPct.toFixed(1)}% (${row.topDelta >= 0 ? "+" : ""}${row.topDelta.toFixed(1)}%)</td>
@@ -472,20 +651,39 @@ async function updateAll() {
   errEl.classList.add("hidden");
 
   try {
-    const [priceData, ...tfResults] = await Promise.all([
-      fetchJson(`${FAPI_BASE}/fapi/v1/ticker/price?symbol=${SYMBOL}`),
-      ...TIMEFRAMES.map(async tf => [tf, await fetchOrderFlow(tf, 24)])
-    ]);
+    const provider = PROVIDERS[PRICE_PROVIDER] || PROVIDERS.binance;
+    const tfResults = await Promise.all(
+      TIMEFRAMES.map(async tf => [tf, await fetchOrderFlow(tf, SCORE_WINDOW)])
+    );
 
-    livePrice = parseFloat(priceData.price);
+    // Giá live: Binance lấy từ ticker; provider khác lấy từ nến đang chạy / nến đóng gần nhất.
+    if (provider.hasOrderFlow) {
+      const priceData = await fetchJson(`${FAPI_BASE}/fapi/v1/ticker/price?symbol=${SYMBOL}`);
+      livePrice = parseFloat(priceData.price);
+    } else {
+      const d = tfResults.find(([tf]) => tf === activeTf);
+      if (d && d[1].liveCandle) livePrice = d[1].liveCandle.price;
+      else if (d) livePrice = d[1].latest.price;
+    }
+
     tfResults.forEach(([tf, data]) => {
       cache[tf] = data;
     });
 
     renderMTF();
     renderActiveView();
+
+    // Độ tươi dữ liệu của khung đang xem.
+    const f = cache[activeTf] ? cache[activeTf].freshness : null;
+    const staleNote = f && f.stale ? " • DỮ LIỆU CŨ" : "";
+    const ageNote = f && f.candleAgeMin != null
+      ? ` • Nến ${TF_LABELS[activeTf]} đóng gần nhất cách đây ${f.candleAgeMin} phút`
+      : "";
+    const ofNote = f && f.orderFlowAgeMin != null
+      ? ` • Order flow mới nhất cách đây ${f.orderFlowAgeMin} phút`
+      : "";
     document.getElementById("last-updated").textContent =
-      `Cập nhật lúc ${new Date().toLocaleTimeString("vi-VN")}`;
+      `Cập nhật lúc ${new Date().toLocaleTimeString("vi-VN")} • Nguồn ${cache[activeTf].providerLabel}${ageNote}${ofNote}${staleNote}`;
   } catch (err) {
     console.error(err);
     errEl.textContent = `Lỗi lấy dữ liệu Order Flow: ${err.message}. Kiểm tra mạng hoặc thử lại.`;
@@ -493,23 +691,58 @@ async function updateAll() {
   }
 }
 
-// --- EVENTS ---
-document.getElementById("tf-buttons").addEventListener("click", e => {
-  const btn = e.target.closest(".tf-btn");
-  if (!btn) return;
-  document.querySelectorAll(".tf-btn").forEach(b => b.classList.remove("active"));
-  btn.classList.add("active");
-  activeTf = btn.dataset.tf;
-  renderActiveView();
-  renderTradingViewWidget(activeTf);
-});
+// Thêm nút M5/M15 và ô MTF tương ứng nếu index.html chưa có (giữ file HTML gốc nguyên).
+function ensureTfUI() {
+  const group = document.getElementById("tf-buttons");
+  if (group) {
+    TIMEFRAMES.forEach(tf => {
+      if (!group.querySelector(`[data-tf="${tf}"]`)) {
+        const btn = document.createElement("button");
+        btn.className = "tf-btn";
+        btn.dataset.tf = tf;
+        btn.textContent = TF_LABELS[tf];
+        group.appendChild(btn);
+      }
+    });
+  }
+  const mtfGrid = document.querySelector(".mtf-grid");
+  if (mtfGrid) {
+    TIMEFRAMES.forEach(tf => {
+      if (!document.getElementById(`mtf-${tf}`)) {
+        const item = document.createElement("div");
+        item.className = "mtf-item";
+        item.innerHTML = `<span>${TF_LABELS[tf]}</span><strong id="mtf-${tf}" class="tag neutral">---</strong>`;
+        mtfGrid.appendChild(item);
+      }
+    });
+  }
+}
 
-document.getElementById("refresh-btn").addEventListener("click", () => {
+// --- EXPORT CHO TEST (Node) ---
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = { classifyBias, calcEMA, PRICE_MOVE_THRESH, computeMetrics, alignByTimestamp };
+}
+
+// --- EVENTS + INIT (chỉ chạy trong trình duyệt) ---
+if (typeof document !== "undefined") {
+  ensureTfUI();
+  document.getElementById("tf-buttons").addEventListener("click", e => {
+    const btn = e.target.closest(".tf-btn");
+    if (!btn) return;
+    document.querySelectorAll(".tf-btn").forEach(b => b.classList.remove("active"));
+    btn.classList.add("active");
+    activeTf = btn.dataset.tf;
+    renderActiveView();
+    renderTradingViewWidget(activeTf);
+  });
+
+  document.getElementById("refresh-btn").addEventListener("click", () => {
+    updateAll();
+    renderTradingViewWidget(activeTf);
+  });
+
+  // Init
   updateAll();
   renderTradingViewWidget(activeTf);
-});
-
-// Init
-updateAll();
-renderTradingViewWidget(activeTf);
-setInterval(updateAll, 60000);
+  setInterval(updateAll, 60000);
+}
