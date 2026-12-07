@@ -288,6 +288,7 @@ h1 {
 }
 
 .bull { color: var(--bull); background: var(--bull-bg); }
+.bull-early { color: var(--bull); background: var(--bull-bg); outline: 1px dashed var(--bull); outline-offset: -1px; }
 .bear { color: var(--bear); background: var(--bear-bg); }
 .neutral { color: var(--neutral); background: var(--neutral-bg); }
 

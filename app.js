@@ -1,4 +1,13 @@
-// XAUUSD Scanner v2.2 — Binance XAUTUSDT primary, M5/M15, closed-candle-only scoring
+// XAUUSD Scanner v2.3 — Binance XAUTUSDT primary, M5/M15, closed-candle-only scoring
+// v2.3: thêm verdict EARLY_BULL ("BULL SỚM — CHỜ XÁC NHẬN"). BULL thường chỉ đủ
+//   điểm khi score >= 2.0 (trên EMA20 +1.5, taker TB3 >= 1.05 +1.0), tức là xác
+//   nhận muộn, sau khi giá đã chạy. EARLY_BULL bắt lúc score còn 0.5–<2.0 nhưng
+//   các thành phần đang xoay chiều cùng lúc: vừa lấy lại EMA20 (reclaimedEma)
+//   hoặc taker nến hiện tại >= 1.05 và đang tăng, taker TB3 gần ngưỡng mua,
+//   cá mập không còn xả, retail chưa FOMO (>= 62% sẽ chặn), và OI không thanh
+//   lý long (oiChange3 <= -0.8% sẽ chặn — đúng case H4 16:12 ngày 07/12/2026,
+//   OI -4.9%). EARLY_BULL KHÔNG phải lệnh mua: nó chỉ nói "đủ 4 điều kiện sớm",
+//   vẫn cần nến M5 đóng lại + M15/H1 đồng thuận (xem ghi chú đa khung ở render).
 // v2.2: thêm chuyển mã XAUUSD / BTCUSD / DXY + nút Check tương quan XAU–DXY.
 //   - XAU: Binance XAUTUSDT (giá + order flow) / TV OANDA:XAUUSD.
 //   - BTC: Binance BTCUSDT (giá + order flow, cùng endpoint Binance) / TV BINANCE:BTCUSDT.
@@ -215,6 +224,13 @@ function computeMetrics(series, idx, period) {
   const priceChange3 = hasPrice ? ((cur.price - prev3.price) / prev3.price) * 100 : 0;
   const oiChange3 = hasOI ? ((cur.oi - prev3.oi) / prev3.oi) * 100 : 0;
 
+  // Dấu hiệu sớm (v2.3): nến trước còn dưới EMA20, nến này đã lấy lại EMA20,
+  // và taker nến hiện tại đang tăng so với nến trước.
+  const prevRow = idx > 0 ? series[idx - 1] : null;
+  const prevBelowEma = !!(prevRow && prevRow.price > 0 && prevRow.ema20 > 0 && prevRow.price < prevRow.ema20);
+  const reclaimedEma = prevBelowEma && cur.price >= cur.ema20;
+  const takerRising = !!(prevRow && cur.takerRatio > prevRow.takerRatio);
+
   return {
     period,
     hasPrice,
@@ -223,6 +239,8 @@ function computeMetrics(series, idx, period) {
     ema20: cur.ema20,
     priceChange3,
     oiChange3,
+    reclaimedEma,
+    takerRising,
     takerRatio: cur.takerRatio,
     takerAvg3,
     topLongPct: cur.topLongPct,
@@ -503,6 +521,33 @@ function classifyBias(m) {
     };
   }
 
+  // v2.3 — BULL SỚM: score chưa đủ 2.0 để thành BULL, nhưng 4 điều kiện sớm
+  // cùng lúc: (1) trên EMA20, vừa lấy lại EMA hoặc giá/taker đang tăng,
+  // (2) taker nến hiện tại >= 1.05 hoặc TB3 gần ngưỡng mua (>= 0.98),
+  // (3) cá mập không còn xả (topDelta/topChange3 >= -0.5),
+  // (4) OI không thanh lý long (oiChange3 > -0.8 khi có OI) và retail < 62%.
+  // Thiếu 1 điều kiện -> vẫn SIDEWAY. Đặc biệt: giá dưới EMA20, hoặc OI
+  // thanh lý long như H4 16:12 ngày 07/12 (OI -4.9%), sẽ KHÔNG bao giờ ra
+  // EARLY_BULL dù taker TB3 còn cao — đó là cái bẫy đã gặp trong case đó.
+  const earlyTrigger = m.reclaimedEma || m.priceChange3 > 0 || m.takerRising;
+  const earlyTaker = m.takerRatio >= 1.05 || m.takerAvg3 >= 0.98;
+  const earlyTopOk = (m.topDelta ?? 0) >= -0.5 && (m.topChange3 ?? 0) >= -0.5;
+  const earlyOiOk = !m.hasOI || m.oiChange3 > -0.8;
+  const earlyRetailOk = (m.retailLongPct ?? 50) < 62;
+  if (score >= 0.5 && score < 2.0 && !belowEma && earlyTrigger && earlyTaker && earlyTopOk && earlyOiOk && earlyRetailOk && m.priceChange3 > -thresh * 0.5) {
+    const earlyNotes = [];
+    if (m.reclaimedEma) earlyNotes.push("Vừa lấy lại EMA20");
+    if (m.takerRatio >= 1.05) earlyNotes.push(`Taker nến hiện tại ${m.takerRatio.toFixed(2)}`);
+    if (m.hasOI && m.oiChange3 >= 0.8) earlyNotes.push(`Long mới mở (OI +${m.oiChange3.toFixed(1)}%)`);
+    if (m.topDelta >= 0) earlyNotes.push(`Cá mập giữ Long (+${m.topDelta.toFixed(1)}%)`);
+    return {
+      verdict: "EARLY_BULL",
+      shortLabel: "BULL SỚM",
+      cssClass: "bull-early",
+      reason: `BULL SỚM — chờ xác nhận, chưa phải BULL (Score ${score.toFixed(1)}): ${detail}${earlyNotes.length ? " | " + earlyNotes.join(" | ") : ""}. Cần thêm: nến đóng lại trên EMA20 + M15/H1 đồng thuận.`
+    };
+  }
+
   return {
     verdict: "SIDEWAY",
     shortLabel: "SIDEWAY",
@@ -569,6 +614,7 @@ function getBadgeText(verdict) {
     case "BEARISH":     return "▼ BEAR (PHE BÁN ÁP ĐẢO)";
     case "STRONG_BULL": return "▲▲ STRONG BULL (PHE MUA ÁP ĐẢO MẠNH)";
     case "BULLISH":     return "▲ BULL (PHE MUA ÁP ĐẢO)";
+    case "EARLY_BULL":  return "▲ BULL SỚM (CHỜ XÁC NHẬN)";
     default:            return "◆ SIDEWAY (GIẰNG CO)";
   }
 }
@@ -600,6 +646,19 @@ function renderActiveView() {
   }
   if (!PROVIDERS[data.provider].hasOrderFlow) {
     reason += ` Nguồn giá ${data.providerLabel} không có order flow — chỉ chấm theo giá + EMA.`;
+  }
+  // v2.3 — Ghi chú đa khung cho BULL SỚM: khung lớn đang bán thì BULL SỚM
+  // ở khung nhỏ không đủ tin. Chỉ là ghi chú, không đổi verdict đã chấm.
+  if (latest.bias.verdict === "EARLY_BULL") {
+    const h1 = cache[`${activeSymbol}:1h`];
+    const h4 = cache[`${activeSymbol}:4h`];
+    const bigBear = [h1, h4].some(d => d && d.latest && d.latest.bias && d.latest.bias.cssClass === "bear");
+    const h4Liquidating = !!(h4 && h4.latest && /Thanh lý Long/.test(h4.latest.bias.reason || ""));
+    if (bigBear || h4Liquidating) {
+      reason += " • Cảnh báo: H1/H4 đang bán / thanh lý long, BULL SỚM chưa đồng thuận đa khung — chờ H1/H4 quay lại đã.";
+    } else {
+      reason += " • Đa khung: H1/H4 không bán, đủ điều kiện chờ xác nhận ở khung này.";
+    }
   }
   document.getElementById("verdict-reason").textContent = reason;
 
