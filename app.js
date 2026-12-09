@@ -1,4 +1,24 @@
-// XAUUSD Scanner v2.3 — Binance XAUTUSDT primary, M5/M15, closed-candle-only scoring
+// XAUUSD Scanner v2.5 — Binance XAUTUSDT primary, M5/M15, closed-candle-only scoring
+// v2.5: RANGE 2 NẾN + ATR(14) + SL GỢI Ý, chỉ ở M30/H1/H4, CHỈ HIỂN THỊ.
+//   Theo cách cộng đồng ForexFactory / TradingView đặt SL: cấu trúc trước, ATR sau.
+//   SL Long = đáy thấp nhất 2 nến đóng gần nhất − 0.5×ATR(14); SL Short = đỉnh cao
+//   nhất 2 nến + 0.5×ATR. Nếu SL cấu trúc cách giá đóng < 1×ATR (nằm trong nhiễu
+//   bình thường — ví dụ H1 08/12: giá đóng 3762.72, đáy 2 nến 3761.54, chỉ cách
+//   $1.18) thì fallback sang SL biến động thuần 1.5×ATR từ giá đóng, và gắn cờ ⚠.
+//   Range 1 nến = high−low nến đóng gần nhất; Range 2 nến = cao nhất−thấp nhất
+//   2 nến đóng gần nhất; ATR(14) Wilder trên toàn bộ nến đóng đã lấy về (120).
+//   Không đổi classifyBias / scoring / verdict. Tính từ klines đã fetch sẵn,
+//   không thêm request API. Áp dụng cho cả 3 mã (XAU/BTC/DXY) vì chỉ dùng high/low/close.
+// v2.4: CHỈ THÊM HIỂN THỊ, không đổi cách chấm nến đã đóng (classifyBias giữ nguyên).
+//   - Cảnh báo nến đang chạy ngược verdict: nếu verdict BULL/STRONG BULL (kể cả
+//     BULL SỚM) mà nến đang chạy dưới EMA20 hoặc taker 1 nến < 1.0 thì hiện
+//     "Nến đang chạy ngược BULL — chờ đóng nến" (gương ngược cho BEAR). Đây là
+//     đúng case 16:12 ngày 07/12/2026: M5 vẫn BULL score +2.5, taker TB3 1.20,
+//     trong khi nến đang chạy đã rớt xuống $3,758.19, M15 taker live chỉ 0.756.
+//   - Cờ dòng tiền H4 cạnh verdict H4: khi OI H4 đổi >= 0.8% thì hiện cờ,
+//     ví dụ "Thanh lý Long (OI -4.9%)" / "Long mới mở (OI +1.2%)".
+//   - liveCandle giờ mang thêm ema20 / takerRatio / buyPct của nến đang chạy
+//     để hàm cảnh báo dùng được; các helper là hàm thuần, có test ở sim_reversal.js.
 // v2.3: thêm verdict EARLY_BULL ("BULL SỚM — CHỜ XÁC NHẬN"). BULL thường chỉ đủ
 //   điểm khi score >= 2.0 (trên EMA20 +1.5, taker TB3 >= 1.05 +1.0), tức là xác
 //   nhận muộn, sau khi giá đã chạy. EARLY_BULL bắt lúc score còn 0.5–<2.0 nhưng
@@ -72,6 +92,13 @@ const TF_MINUTES = { "5m": 5, "15m": 15, "30m": 30, "1h": 60, "4h": 240 };
 const PRICE_MOVE_THRESH = { "5m": 0.15, "15m": 0.25, "30m": 0.35, "1h": 0.55, "4h": 0.95 };
 const EMA_WARMUP_CANDLES = 120; // số nến lấy về để warm-up EMA20 (v1 chỉ lấy 34)
 const SCORE_WINDOW = 24;         // số nến ĐÃ ĐÓNG gần nhất được chấm điểm
+
+// --- v2.5: RANGE + SL GỢI Ý (M30/H1/H4) ---
+const RANGE_SL_TFS = ["30m", "1h", "4h"]; // chỉ tính SL gợi ý ở 3 khung cấu trúc
+const ATR_PERIOD = 14;          // chu kỳ ATR, chuẩn Wilder / cộng đồng
+const RANGE_SL_BUFFER_ATR = 0.5; // buffer vượt swing = 0.5×ATR (cộng đồng: 0.5–1.5)
+const RANGE_SL_MIN_DIST_ATR = 1.0; // SL phải cách giá đóng ≥ 1×ATR, nếu không là nhiễu
+const RANGE_SL_FALLBACK_ATR = 1.5; // fallback: SL biến động thuần 1.5×ATR từ giá đóng
 
 const PROVIDERS = {
   binance: { label: "Binance XAUTUSDT", hasOrderFlow: true },
@@ -357,6 +384,10 @@ async function fetchOrderFlow(period, limit = SCORE_WINDOW, symbolKey = activeSy
     liveCandle = {
       timestamp: liveKline.kline.openTime,
       price: liveKline.kline.close,
+      ema20: liveKline.ema20,
+      takerRatio: liveRow.takerRatio,
+      buyPct: liveRow.buyPct,
+      sellPct: liveRow.sellPct,
       provisionalBias: classifyBias(m),
       closesAt: liveKline.kline.closeTime
     };
@@ -371,12 +402,18 @@ async function fetchOrderFlow(period, limit = SCORE_WINDOW, symbolKey = activeSy
   const orderFlowStale = provider.hasOrderFlow && orderFlowAgeMin != null && orderFlowAgeMin > 15;
   const liveOi = liveOiData && liveOiData.openInterest ? parseFloat(liveOiData.openInterest) : null;
 
+  // v2.5 — Range 2 nến + ATR(14) + SL gợi ý, tính từ toàn bộ nến ĐÃ ĐÓNG đã
+  // lấy về (120 nến warm-up), không thêm request. Chỉ hiển thị, không chấm điểm.
+  const closedKlines = closedIdx.map(i => klines[i]);
+  const rangeSL = computeRangeSL(closedKlines);
+
   return {
     symbolKey,
     latest: rows[rows.length - 1],
     history: rows.slice(-5).reverse(),
     liveCandle,
     liveOi,
+    rangeSL,
     provider: priceProvider,
     providerLabel: provider.hasOrderFlow ? `Binance ${binanceSymbol}` : provider.label,
     freshness: {
@@ -556,6 +593,97 @@ function classifyBias(m) {
   };
 }
 
+// --- v2.4: CẢNH BÁO NẾN ĐANG CHẠY + CỜ DÒNG TIỀN H4 (chỉ hiển thị) ---
+// Hai hàm thuần, không đổi verdict/score đã chấm từ nến đóng.
+// runningCandleWarning(bias, liveCandle): trả về chuỗi cảnh báo hoặc null.
+//   - BULL (BULLISH / STRONG_BULL / EARLY_BULL) mà nến đang chạy dưới EMA20
+//     hoặc taker 1 nến < 1.0 (phe bán đang chủ động trong nến hiện tại).
+//   - BEAR (BEARISH / STRONG_BEAR) mà nến đang chạy trên EMA20 hoặc taker
+//     1 nến > 1.0. Ngưỡng taker 1.0 = mua/bán cân bằng trong chính nến đó,
+//     khác takerAvg3 (trung bình 3 nến đóng) mà verdict đang dùng.
+//   - SIDEWAY và các verdict cảnh báo đặc biệt (SELL_ABSORB, FALL_KNIFE,
+//     BULL_TRAP, BEAR_TRAP) không thêm cảnh báo này — chúng đã là cảnh báo.
+// h4FlowFlag(latest): cờ OI của khung H4, dùng ngưỡng 0.8% như trong scoring
+//   (oiChange3 <= -0.8% = thanh lý long, >= +0.8% = long mới mở).
+function runningCandleWarning(bias, liveCandle) {
+  if (!bias || !liveCandle || liveCandle.price == null || liveCandle.ema20 == null) return null;
+  const verdict = bias.verdict;
+  const isBull = verdict === "BULLISH" || verdict === "STRONG_BULL" || verdict === "EARLY_BULL";
+  const isBear = verdict === "BEARISH" || verdict === "STRONG_BEAR";
+  if (!isBull && !isBear) return null;
+  const taker = liveCandle.takerRatio;
+  if (isBull) {
+    const belowEma = liveCandle.price < liveCandle.ema20;
+    const takerSelling = taker != null && taker < 1.0;
+    if (!belowEma && !takerSelling) return null;
+    const causes = [];
+    if (belowEma) causes.push(`giá đang chạy $${liveCandle.price.toFixed(2)} dưới EMA20 $${liveCandle.ema20.toFixed(2)}`);
+    if (takerSelling) causes.push(`taker nến đang chạy ${taker.toFixed(2)} (bán chủ động)`);
+    return `⚠ Nến đang chạy ngược BULL — ${causes.join(" + ")} — chờ đóng nến.`;
+  }
+  const aboveEma = liveCandle.price > liveCandle.ema20;
+  const takerBuying = taker != null && taker > 1.0;
+  if (!aboveEma && !takerBuying) return null;
+  const causes = [];
+  if (aboveEma) causes.push(`giá đang chạy $${liveCandle.price.toFixed(2)} trên EMA20 $${liveCandle.ema20.toFixed(2)}`);
+  if (takerBuying) causes.push(`taker nến đang chạy ${taker.toFixed(2)} (mua chủ động)`);
+  return `⚠ Nến đang chạy ngược BEAR — ${causes.join(" + ")} — chờ đóng nến.`;
+}
+
+function h4FlowFlag(latest) {
+  if (!latest || latest.oiChange3 == null) return null;
+  if (latest.oiChange3 <= -0.8) return `⚠ Thanh lý Long (OI ${latest.oiChange3.toFixed(1)}%)`;
+  if (latest.oiChange3 >= 0.8) return `Long mới mở (OI +${latest.oiChange3.toFixed(1)}%)`;
+  return null;
+}
+
+// --- v2.5: RANGE 2 NẾN + ATR(14) + SL GỢI Ý (hàm thuần, có test) ---
+// ATR Wilder: true range = max(high−low, |high−prevClose|, |low−prevClose|),
+// seed = trung bình 14 TR đầu, sau đó làm mịn Wilder. Cần ≥ 15 nến đóng.
+function calcATR(candles, period = ATR_PERIOD) {
+  if (!candles || candles.length < period + 1) return null;
+  const tr = [];
+  for (let i = 1; i < candles.length; i++) {
+    const h = candles[i].high, l = candles[i].low, pc = candles[i - 1].close;
+    tr.push(Math.max(h - l, Math.abs(h - pc), Math.abs(l - pc)));
+  }
+  let atr = tr.slice(0, period).reduce((a, b) => a + b, 0) / period;
+  for (let i = period; i < tr.length; i++) atr = (atr * (period - 1) + tr[i]) / period;
+  return atr;
+}
+
+// computeRangeSL(closed): closed = nến ĐÃ ĐÓNG, cũ -> mới, có high/low/close.
+// Trả về null nếu < 2 nến đóng. SL Long/Short = null nếu chưa đủ nến tính ATR.
+//   range1 = high−low nến đóng gần nhất; range2 = cao nhất−thấp nhất 2 nến.
+//   slLong = low2 − 0.5×ATR; slShort = high2 + 0.5×ATR (cấu trúc + buffer).
+//   Nếu SL cấu trúc cách giá đóng < 1×ATR (trong nhiễu, hoặc giá đã phá vỡ
+//   đáy/đỉnh 2 nến) thì fallback = giá đóng ∓ 1.5×ATR, kèm cờ *Fallback = true.
+function computeRangeSL(closed) {
+  if (!closed || closed.length < 2) return null;
+  const last = closed[closed.length - 1];
+  const prev = closed[closed.length - 2];
+  const range1 = last.high - last.low;
+  const low2 = Math.min(last.low, prev.low);
+  const high2 = Math.max(last.high, prev.high);
+  const range2 = high2 - low2;
+  const price = last.close;
+  const atr = calcATR(closed, ATR_PERIOD);
+  let slLong = null, slShort = null, longFallback = false, shortFallback = false;
+  if (atr !== null && atr > 0) {
+    slLong = low2 - RANGE_SL_BUFFER_ATR * atr;
+    if (price - slLong < RANGE_SL_MIN_DIST_ATR * atr) {
+      slLong = price - RANGE_SL_FALLBACK_ATR * atr;
+      longFallback = true;
+    }
+    slShort = high2 + RANGE_SL_BUFFER_ATR * atr;
+    if (slShort - price < RANGE_SL_MIN_DIST_ATR * atr) {
+      slShort = price + RANGE_SL_FALLBACK_ATR * atr;
+      shortFallback = true;
+    }
+  }
+  return { price, range1, range2, atr, low2, high2, slLong, slShort, longFallback, shortFallback };
+}
+
 // --- TRADINGVIEW TECHNICAL ANALYSIS WIDGET ---
 // Widget vẫn dùng OANDA:XAUUSD (spot). Lưu ý: khi provider giá là Binance XAUTUSDT
 // hoặc Yahoo GC=F, giá hiển thị ở widget có thể lệch vài USD so với giá chấm điểm
@@ -647,6 +775,14 @@ function renderActiveView() {
   if (!PROVIDERS[data.provider].hasOrderFlow) {
     reason += ` Nguồn giá ${data.providerLabel} không có order flow — chỉ chấm theo giá + EMA.`;
   }
+  // v2.4 — Cảnh báo nến đang chạy ngược verdict (chỉ hiển thị, không đổi badge).
+  const runWarn = runningCandleWarning(latest.bias, data.liveCandle);
+  if (runWarn) reason += ` • ${runWarn}`;
+  // v2.4 — Cờ dòng tiền H4 cạnh verdict H4 (tránh lặp lại nếu reason đã có).
+  if (activeTf === "4h") {
+    const flag = h4FlowFlag(latest);
+    if (flag && !reason.includes(flag.replace("⚠ ", ""))) reason += ` • ${flag}`;
+  }
   // v2.3 — Ghi chú đa khung cho BULL SỚM: khung lớn đang bán thì BULL SỚM
   // ở khung nhỏ không đủ tin. Chỉ là ghi chú, không đổi verdict đã chấm.
   if (latest.bias.verdict === "EARLY_BULL") {
@@ -711,6 +847,39 @@ function renderActiveView() {
     retailStatus.className = "ind-status text-muted";
   }
 
+  // Card 4 (v2.5): Range 2 nến + ATR(14) + SL gợi ý — chỉ ở M30/H1/H4.
+  // SL tính từ giá đóng nến gần nhất (không dùng nến đang chạy). Chỉ hiển thị.
+  const rangeEl = document.getElementById("metric-range");
+  const rangeStatus = document.getElementById("metric-range-status");
+  if (rangeEl && rangeStatus) {
+    const p = sym.pricePrefix;
+    const r = data.rangeSL;
+    if (!RANGE_SL_TFS.includes(activeTf)) {
+      rangeEl.textContent = "---";
+      rangeStatus.textContent = "SL gợi ý chỉ tính ở M30 / H1 / H4 — khung nhỏ chỉ canh điểm vào.";
+      rangeStatus.className = "ind-status text-muted";
+    } else if (!r) {
+      rangeEl.textContent = "---";
+      rangeStatus.textContent = "Chưa đủ nến đóng để tính range.";
+      rangeStatus.className = "ind-status text-muted";
+    } else if (r.slLong == null || r.slShort == null) {
+      rangeEl.textContent = `Range 1 nến ${p}${r.range1.toFixed(2)} • 2 nến ${p}${r.range2.toFixed(2)}`;
+      rangeStatus.textContent = "Chưa đủ nến tính ATR(14) nên chưa có SL gợi ý.";
+      rangeStatus.className = "ind-status text-muted";
+    } else {
+      const dLong = r.price - r.slLong;
+      const dShort = r.slShort - r.price;
+      rangeEl.textContent = `SL Long ${p}${r.slLong.toFixed(2)} • SL Short ${p}${r.slShort.toFixed(2)}`;
+      const warns = [];
+      if (r.longFallback) warns.push("Long dùng 1.5×ATR");
+      if (r.shortFallback) warns.push("Short dùng 1.5×ATR");
+      rangeStatus.textContent =
+        `Range 1 nến ${p}${r.range1.toFixed(2)} • 2 nến ${p}${r.range2.toFixed(2)} • ATR(14) ${p}${r.atr.toFixed(2)} • cách giá ${p}${dLong.toFixed(2)} / ${p}${dShort.toFixed(2)}`
+        + (warns.length ? ` • ⚠ SL cấu trúc quá sát giá — ${warns.join(" + ")} (trong nhiễu).` : "");
+      rangeStatus.className = warns.length ? "ind-status text-bear" : "ind-status text-muted";
+    }
+  }
+
   // History Table — chỉ nến đã đóng, không còn tag LIVE.
   const tbody = document.getElementById("history-tbody");
   tbody.innerHTML = history.map(row => `
@@ -732,6 +901,21 @@ function renderMTF() {
     if (!el || !data) return;
     el.textContent = data.latest.bias.shortLabel;
     el.className = `tag ${data.latest.bias.cssClass}`;
+    // v2.4 — dấu ⚠ cạnh verdict từng khung khi nến đang chạy ngược verdict,
+    // và cờ dòng tiền H4 cạnh verdict H4. Chỉ hiển thị (title), không đổi verdict.
+    const notes = [];
+    const warn = runningCandleWarning(data.latest.bias, data.liveCandle);
+    if (warn) notes.push(warn);
+    if (tf === "4h") {
+      const flag = h4FlowFlag(data.latest);
+      if (flag) notes.push(flag);
+    }
+    if (notes.length) {
+      el.textContent += " ⚠";
+      el.title = notes.join(" | ");
+    } else {
+      el.title = "";
+    }
   });
 }
 
@@ -916,7 +1100,7 @@ async function checkCorrelation() {
 
 // --- EXPORT CHO TEST (Node) ---
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { classifyBias, calcEMA, PRICE_MOVE_THRESH, computeMetrics, alignByTimestamp, pearson, classifyCorrelation, trendSummary };
+  module.exports = { classifyBias, calcEMA, PRICE_MOVE_THRESH, computeMetrics, alignByTimestamp, pearson, classifyCorrelation, trendSummary, runningCandleWarning, h4FlowFlag, calcATR, computeRangeSL };
 }
 
 // --- EVENTS + INIT (chỉ chạy trong trình duyệt) ---

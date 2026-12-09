@@ -10,7 +10,7 @@
 // v2 báo sớm hơn v1 đúng 1 cây nến (30 phút ở M30, 5 phút ở M5).
 // Chiều ngược lại cũng đúng: với một cú giảm một chiều sạch, không hồi trong nến,
 // v2 chậm hơn v1 tối đa 1 cây nến — đó là cái giá của việc chờ xác nhận đóng nến.
-const { classifyBias } = require("./app.js");
+const { classifyBias, runningCandleWarning, h4FlowFlag } = require("./app.js");
 
 function metrics({ period, price, ema20, priceChange3, oiChange3 = 0, takerAvg3 = 1.0,
   topDelta = 0, topChange3 = 0, retailLongPct = 55, retailChange3 = 0, hasOI = true,
@@ -98,3 +98,49 @@ check("D: retail 65% FOMO thi khong early", classifyBias(metrics({
   takerAvg3: 1.00, takerRatio: 1.12, takerRising: true, reclaimedEma: true,
   topDelta: -0.5, topChange3: 0, retailLongPct: 65
 })), "SIDEWAY");
+
+console.log("");
+console.log("=== v2.4: canh bao nen dang chay nguoc verdict + co dong tien H4 ===");
+function checkWarn(name, bias, live, expectWarn) {
+  const got = runningCandleWarning(bias, live);
+  const ok = expectWarn ? !!got : got === null;
+  console.log(`${ok ? "PASS" : "FAIL"} ${name}: ${got === null ? "null" : got}`);
+  if (!ok) process.exitCode = 1;
+}
+function checkFlag(name, latest, expected) {
+  const got = h4FlowFlag(latest);
+  const ok = got === expected;
+  console.log(`${ok ? "PASS" : "FAIL"} ${name}: got ${got} (expected ${expected})`);
+  if (!ok) process.exitCode = 1;
+}
+// A: case 16:12 07/12 — M5 BULL score +2.5, nen dang chay $3,758.19 duoi EMA20,
+//    taker live 0.756 -> canh bao (ca 2 nguyen nhan).
+checkWarn("A: BULL + nen chay duoi EMA + taker 0.756",
+  { verdict: "BULLISH" }, { price: 3758.19, ema20: 3771, takerRatio: 0.756 }, true);
+// B: BULL, chi taker ban (gia van tren EMA) -> van canh bao.
+checkWarn("B: BULL + taker live 0.90, gia tren EMA",
+  { verdict: "STRONG_BULL" }, { price: 3790, ema20: 3775, takerRatio: 0.90 }, true);
+// C: BULL, nen chay dong thuan (tren EMA, taker mua) -> khong canh bao.
+checkWarn("C: BULL + nen chay tren EMA + taker 1.20",
+  { verdict: "BULLISH" }, { price: 3790, ema20: 3775, takerRatio: 1.20 }, false);
+// D: guong BEAR — BEAR ma nen chay tren EMA + taker mua -> canh bao.
+checkWarn("D: BEAR + nen chay tren EMA + taker 1.25",
+  { verdict: "BEARISH" }, { price: 3780, ema20: 3775, takerRatio: 1.25 }, true);
+// E: SIDEWAY -> khong canh bao du nen chay nguoc.
+checkWarn("E: SIDEWAY + nen chay duoi EMA",
+  { verdict: "SIDEWAY" }, { price: 3750, ema20: 3775, takerRatio: 0.80 }, false);
+// F: khong co nen dang chay -> khong canh bao.
+checkWarn("F: BULL + khong co liveCandle",
+  { verdict: "BULLISH" }, null, false);
+// G: H4 thanh ly long OI -4.9% (case 16:12) -> co thanh ly.
+checkFlag("G: H4 OI -4.9%", { oiChange3: -4.9 }, "⚠ Thanh lý Long (OI -4.9%)");
+// H: H4 long moi mo OI +1.2% -> co long moi.
+checkFlag("H: H4 OI +1.2%", { oiChange3: 1.2 }, "Long mới mở (OI +1.2%)");
+// I: H4 OI doi nho +0.2% -> khong co.
+checkFlag("I: H4 OI +0.2%", { oiChange3: 0.2 }, null);
+// J: scoring khong doi — case A van la BULL khi cham nen dong.
+check("J: scoring giu nguyen, BULL van BULL", classifyBias(metrics({
+  period: "5m", price: 3785, ema20: 3771, priceChange3: 0.40, oiChange3: 0.5,
+  takerAvg3: 1.20, takerRatio: 1.20, takerRising: false, reclaimedEma: false,
+  topDelta: 0.2, topChange3: 0, retailLongPct: 54
+})), "STRONG_BULL");
