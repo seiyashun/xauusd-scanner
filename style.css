@@ -281,6 +281,14 @@ h1 {
   font-size: 0.8rem;
 }
 
+/* v2.6: đếm ngược đóng nến từng khung — số nhỏ dưới tag verdict, cập nhật mỗi giây. */
+.mtf-countdown {
+  font-size: 0.72rem;
+  color: var(--neutral);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+}
+
 .tag {
   padding: 3px 6px;
   border-radius: 4px;

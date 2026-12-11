@@ -919,6 +919,34 @@ function renderMTF() {
   });
 }
 
+// --- v2.6: ĐẾM NGƯỢC ĐÓNG NẾN TỪNG KHUNG (MTF) ---
+// Nến Binance đóng theo biên UTC: M5 mỗi 5 phút, M15 mỗi 15, M30 mỗi 30,
+// H1 đầu giờ, H4 lúc 00/04/08/12/16/20 UTC. Đếm ngược tính từ đồng hồ máy
+// người xem (giờ UTC), không cần gọi API — chỉ hiển thị, không đổi verdict
+// hay điểm số. `now` là tham số để test được; trình duyệt gọi không truyền.
+function msToCandleClose(tf, now = new Date()) {
+  const mins = TF_MINUTES[tf];
+  if (!mins) return null;
+  const epochMin = now.getUTCHours() * 60 + now.getUTCMinutes();
+  const remainMin = mins - (epochMin % mins);
+  return remainMin * 60000 - now.getUTCSeconds() * 1000 - now.getUTCMilliseconds();
+}
+function formatCountdown(ms) {
+  if (ms == null || ms < 0) return "--:--";
+  const totalSec = Math.ceil(ms / 1000);
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  const mm = String(m).padStart(2, "0"), ss = String(s).padStart(2, "0");
+  return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+function updateCountdowns() {
+  TIMEFRAMES.forEach(tf => {
+    const el = document.getElementById(`cd-${tf}`);
+    if (el) el.textContent = formatCountdown(msToCandleClose(tf));
+  });
+}
+
 // --- MAIN LOOP ---
 async function updateAll() {
   const errEl = document.getElementById("error-banner");
@@ -992,7 +1020,7 @@ function ensureTfUI() {
       if (!item) {
         item = document.createElement("div");
         item.className = "mtf-item";
-        item.innerHTML = `<span>${TF_LABELS[tf]}</span><strong id="mtf-${tf}" class="tag neutral">---</strong>`;
+        item.innerHTML = `<span>${TF_LABELS[tf]}</span><strong id="mtf-${tf}" class="tag neutral">---</strong><span class="mtf-countdown" id="cd-${tf}">--:--</span>`;
       }
       mtfGrid.appendChild(item);
     });
@@ -1100,7 +1128,7 @@ async function checkCorrelation() {
 
 // --- EXPORT CHO TEST (Node) ---
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { classifyBias, calcEMA, PRICE_MOVE_THRESH, computeMetrics, alignByTimestamp, pearson, classifyCorrelation, trendSummary, runningCandleWarning, h4FlowFlag, calcATR, computeRangeSL };
+  module.exports = { classifyBias, calcEMA, PRICE_MOVE_THRESH, computeMetrics, alignByTimestamp, pearson, classifyCorrelation, trendSummary, runningCandleWarning, h4FlowFlag, calcATR, computeRangeSL, msToCandleClose, formatCountdown };
 }
 
 // --- EVENTS + INIT (chỉ chạy trong trình duyệt) ---
@@ -1146,4 +1174,7 @@ if (typeof document !== "undefined") {
   updateAll();
   renderTradingViewWidget(activeTf);
   setInterval(updateAll, 60000);
+  // v2.6: đếm ngược đóng nến chạy riêng mỗi giây (không chờ vòng updateAll 60s).
+  updateCountdowns();
+  setInterval(updateCountdowns, 1000);
 }
